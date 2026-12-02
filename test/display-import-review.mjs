@@ -22,7 +22,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assertCurrentInTransaction(){return digest(material.snapshot);}}});
  const f=clockFixture(store.authenticationClock.scope,null,{sampleWindowPolicy:'authentication-clock-sample/2'});
  const clock=startAuthenticationClock(f.source,store.authenticationClock,f.provider,{schedule:false});
- let app,expectedView,restoredDraft,cancelled,namedVersion;
+ let app,expectedView,restoredDraft,cancelled,namedVersion,seriesVersion;
  try{
   const session=id(),stamp=ns=>new Date(Number(ns/1000000n)).toISOString(),now=clock.current();
   const handle={issuer_service_id:issuer.service_id,token_binding_digest:digest(id()),snapshot:{...issuer,
@@ -246,6 +246,47 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assert.deepEqual(await getVersion('1'),expectedView);
   assert.deepEqual((await getVersion(null)).rows,v4.body.rows);
   assert.deepEqual((await post('get',{schedule_id,version:null})).activation.body.schedule_version_ref,published.ref);
+  const seriesTarget={schedule_id:id(),definition_id:target.definition_id};
+  const rule={item_id:'edition',series_id:'weekly-programme',anchor_date:'2027-03-12',end_date:null,interval:1,
+   pattern:{frequency:'daily'},time_zone:'America/New_York',overlap:'later',exception_dates:['2027-03-13'],
+   slots:[{slot_id:'night',local_time:'02:30:00.000'}],steps:timed.steps};
+  const coverage={from_date:'2027-03-12',through_date:'2027-03-15'};
+  const pre=(rules,expected_version,range=coverage)=>post('preview-recurrences',{...seriesTarget,rules,expected_version,coverage:range});
+  const firstGen=await pre([rule],null);
+  assert.deepEqual(firstGen.body.entries.map(e=>e.state),['scheduled','exception','gap','scheduled']);
+  assert.deepEqual(firstGen.body.entries.filter(e=>e.state==='scheduled').map(e=>e.nominal_utc),
+   ['2027-03-12T07:30:00.000Z','2027-03-15T06:30:00.000Z']);
+  const seriesContext=await newContext('publishSchedule');
+  const publishSeries=(preview,expected_version)=>({schedule_id:seriesTarget.schedule_id,version:{
+   ...versionInput(null,expected_version).version,context:{context_id:seriesContext,idempotency_key:id()},
+   recurrence:{rules:preview.body.rules,coverage:preview.body.coverage,preview_digest:preview.preview_digest}}});
+  const requestSeries=(preview,revision)=>{const req=publishSeries(preview,revision);delete req.version.display_draft_ref;return req;};
+  const releaseSeries=requestSeries(firstGen,null);
+  await post('publish',{...releaseSeries,version:{...releaseSeries.version,recurrence:{...releaseSeries.version.recurrence,preview_digest:digest('other')}}},409);
+  const firstSeries=await post('publish',releaseSeries);
+  assert.equal(firstSeries.body.format,'leafseamer.schedule-version/3');
+  assert.equal(firstSeries.body.items.length,2);
+  assert.deepEqual(firstSeries.body.recurrence,firstGen.body);
+  const changedRule={...rule,slots:[{slot_id:'night',local_time:'03:30:00.000'}]};
+  const secondGen=await pre([changedRule],'1');
+  assert.deepEqual(secondGen.body.changes.changed,firstGen.body.entries.map(entry=>entry.logical_key_digest));
+  assert.deepEqual(secondGen.body.entries.map(e=>e.state),['scheduled','exception','scheduled','scheduled']);
+  assert.deepEqual(secondGen.body.previous_entries,firstGen.body.entries);
+  const switched=await pre([{...changedRule,series_id:'replacement'}],'1');
+  await post('publish',requestSeries(switched,'1'),409);
+  seriesVersion=await post('publish',requestSeries(secondGen,'1'));
+  assert.equal(seriesVersion.body.items.length,3);
+  for(const old of firstSeries.body.items){
+   const moved=seriesVersion.body.items.find(item=>item.logical_key_digest===old.logical_key_digest);
+   assert.equal(moved.occurrence_id,old.occurrence_id);assert.notEqual(moved.nominal_utc,old.nominal_utc);
+  }
+  assert.deepEqual(await post('publish',releaseSeries),firstSeries);
+  const activateSeries={schedule_id:seriesTarget.schedule_id,activation:{context:{context_id:await newContext('activateSchedule'),idempotency_key:id()},
+   expected_revision:null,schedule_version_ref:seriesVersion.ref}};
+  await post('activate',activateSeries);
+  const activeSeries=await post('get',{schedule_id:seriesTarget.schedule_id,version:null});
+  assert.deepEqual(activeSeries.activation.body.schedule_version_ref,seriesVersion.ref);
+  assert.deepEqual(activeSeries.occurrences.map(o=>o.occurrence_id),seriesVersion.body.items.map(i=>i.occurrence_id));
   if(exerciseCancellation)await exerciseCancellation(async (pollFile,waitForProvider)=>{
    await post('create-context',{operation_id:'cancelScheduleImport',ttl_ms:60000,max_unique_requests:1},403,restricted);
    const context_id=await newContext('cancelScheduleImport');
@@ -276,7 +317,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
  }finally{await app?.close();clock.stop();store.close();}
  const db=new Database(path.join(directory,'seamer.sqlite'),{readonly:true});
  try{
-  for(const [table,count] of Object.entries({schedule_version:2,schedule_activation:1,schedule_occurrence:2,schedule_execution_admission:0}))
+  for(const [table,count] of Object.entries({schedule_version:4,schedule_activation:2,schedule_occurrence:5,schedule_execution_admission:0}))
    assert.equal(db.prepare('SELECT count(*) FROM '+table).pluck().get(),count,table);
   assert.equal(db.prepare('SELECT count(*) FROM schedule_display_draft').pluck().get(),10);
  }finally{db.close();}
@@ -285,6 +326,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   return {scope,operation_id,definition_id,context_id,request_epoch:identity.request_epoch};
  }}});
  try{
+  assert.deepEqual(reopened.schedules.get(null,seriesVersion.ref.id,null).version,seriesVersion);
   assert.deepEqual(reopened.schedules.get(null,expectedView.schedule_id,'2').version,namedVersion);
   assert.deepEqual(reopened.schedules.getDisplayVersion(null,expectedView.schedule_id,'1'),expectedView);
   assert.deepEqual(reopened.schedules.getDisplayDraft(null,{schedule_id:expectedView.schedule_id,definition_id:expectedView.definition_id,version:null}),restoredDraft);

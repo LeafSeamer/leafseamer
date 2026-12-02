@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {canonical,digest,same} from './runtime/auth-clock-value.mjs';
 import {freeze} from './automation-expression.mjs';
 import {readImport} from './schedule-import-original.mjs';
+import {generateRecurrences,validStepWindow} from './schedule-recurrence.mjs';
 import {localMilliseconds,namedCalendarRef,openNamedCalendar} from './schedule-calendar.mjs';
 import {scheduleDirectory} from './schedule-directory.mjs';
 import {scheduleClockStore} from './schedule-clock.mjs';
@@ -17,9 +18,9 @@ const ref=(id,revision,digest)=>({id,revision,digest});
 const put=result=>need(result.changes===1,'storage');
 const calendarProfile={format:'leafseamer.calendar-fixed-offset/1',calendar:'iso8601',time_scale:'posix-utc',precision:'milliseconds'};
 const calendarRef=freeze(ref('calendar.fixed-offset','1',digest(calendarProfile)));
-const limit=86400000;
 const windowIndex=item=>item.step_windows.map(({step_id,step_window_digest})=>({step_id,step_window_digest}));
-const planDigest=body=>digest(body.format==='leafseamer.schedule-version/2'?
+const planDigest=body=>digest(body.format==='leafseamer.schedule-version/3'?
+ {items:body.items,recurrence:body.recurrence,display_draft_ref:body.display_draft_ref??null,display_rows_digest:body.display_rows_digest??null}:body.format==='leafseamer.schedule-version/2'?
  {items:body.items,display_draft_ref:body.display_draft_ref,display_rows_digest:body.display_rows_digest}:body.items);
 
 function displayView(version,draft){
@@ -58,6 +59,7 @@ function timestamp(ms){
 export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,publications}){
  const scope=freeze({authority_service_id:service.service_id,database_instance_id:service.database_instance_id});
  const calendar=Number(service.schema_revision)>=56?openNamedCalendar():null;
+ const seriesEnabled=Number(service.schema_revision)>=57;
  const supportsDisplayVersions=Number(service.schema_revision)>=51;
  const admissions=Number(service.schema_revision)>=38?db.prepare('SELECT body_jcs,body_digest FROM schedule_execution_admission WHERE occurrence_id=?').raw():null;
  const clock=Number(service.schema_revision)>=37?scheduleClockStore(db,scope,bootId,admissions&&((id)=>Boolean(admissions.get(id)))):null;
@@ -75,9 +77,9 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
    db.prepare('SELECT version,body_jcs,body_digest FROM schedule_version WHERE schedule_id=? AND version=?').raw().get(scheduleId,pad(version)));
   if(!row)return null;
   const [column,text,checksum]=row,body=original(text,checksum);
-  need((body.format==='leafseamer.schedule-version/1'||supportsDisplayVersions&&body.format==='leafseamer.schedule-version/2')&&
+  need((seriesEnabled&&body.format==='leafseamer.schedule-version/3'||body.format==='leafseamer.schedule-version/1'||supportsDisplayVersions&&body.format==='leafseamer.schedule-version/2')&&
    same(body.scope,scope)&&body.schedule_id===scheduleId&&body.version===String(BigInt(column))&&
-   body.plan_digest===planDigest(body)&&same(body.calendar_profile_ref,calendar&&body.items.some(item=>Object.hasOwn(item,'time_zone'))?namedCalendarRef:calendarRef),'integrity');
+   body.plan_digest===planDigest(body)&&same(body.calendar_profile_ref,(body.format==='leafseamer.schedule-version/3'||calendar&&body.items.some(item=>Object.hasOwn(item,'time_zone')))?namedCalendarRef:calendarRef),'integrity');
   return {ref:ref(scheduleId,body.version,checksum),body};
  }
  function readActivation(scheduleId,revision=null){
@@ -93,8 +95,7 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
  function next(value){
   const result=String(BigInt(value??'0')+1n);need(revision(result),'revision_exhausted');return result;
  }
- function occurrence(scheduleId,itemId,key){
-  const logical_key={authority_id:scope.authority_service_id,schedule_id:scheduleId,item_id:itemId,one_shot_key:key};
+ function occurrence(scheduleId,itemId,key,logical_key={authority_id:scope.authority_service_id,schedule_id:scheduleId,item_id:itemId,one_shot_key:key}){
   const logical_key_digest=digest(logical_key),existing=db.prepare('SELECT one_shot_key,occurrence_id,logical_key_digest FROM schedule_occurrence WHERE schedule_id=? AND item_id=?').raw().get(scheduleId,itemId);
   if(existing){
    need(existing[0]===key&&existing[2]===logical_key_digest,'occurrence_identity');
@@ -117,22 +118,57 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
    nominal=Date.parse(choice.nominal_utc);
    zoneFields={time_zone:item.time_zone,canonical_zone:resolved.canonical_zone,resolution_digest:choice.resolution_digest};
   }else nominal=localMilliseconds(item.local_start)-resolveOffset(item.offset)*60000;
+  const windows=stepWindows(item.steps,actions,nominal);
+  return {...occurrence(scheduleId,item.item_id,item.one_shot_key),item_id:item.item_id,one_shot_key:item.one_shot_key,
+   local_start:item.local_start,offset:item.offset,...zoneFields,nominal_utc:timestamp(nominal),step_windows:windows};
+ }
+ function stepWindows(steps,actions,nominal){
+  need(Array.isArray(steps)&&steps.length===actions.size,'step');
   const seen=new Set();
-  const windows=item.steps.map(step=>{
+  return steps.map(step=>{
    need(fields(step,'latest_start_offset_ms,role,start_offset_ms,step_id')&&actions.has(step.step_id)&&!seen.has(step.step_id)&&
     ['prepare','on_air','follow_up'].includes(step.role),'step');
    seen.add(step.step_id);
    const {start_offset_ms,latest_start_offset_ms}=step;
-   need([start_offset_ms,latest_start_offset_ms].every(x=>Number.isSafeInteger(x)&&Math.abs(x)<=limit)&&
-    start_offset_ms<latest_start_offset_ms&&(step.role==='prepare'?start_offset_ms<0:start_offset_ms>=0),'window');
+   need(validStepWindow(step),'window');
    const start=nominal+start_offset_ms,end=nominal+latest_start_offset_ms;
    const body={step_window_id:randomUUID(),...step,action_binding_id:actions.get(step.step_id),
     not_before:timestamp(start),not_after:timestamp(end),
     window:{not_before_utc_ns:String(BigInt(start)*1000000n),not_after_utc_ns:String(BigInt(end)*1000000n)}};
    return {...body,step_window_digest:digest(body)};
   });
-  return {...occurrence(scheduleId,item.item_id,item.one_shot_key),item_id:item.item_id,one_shot_key:item.one_shot_key,
-   local_start:item.local_start,offset:item.offset,...zoneFields,nominal_utc:timestamp(nominal),step_windows:windows};
+ }
+ function prepareSeries(authentication,scheduleId,definitionId,expected,coverage,rules,context=null){
+  need(id(scheduleId)&&id(definitionId)&&nullableRevision(expected),'request');
+  const base=writer(()=>{
+   authorize(authentication,context?'publishSchedule':'getSchedule',definitionId,context);
+   const bound=definition(scheduleId);need(!bound||bound===definitionId,'version_conflict');
+   const version=expected===null?null:readVersion(scheduleId,expected);
+   need(expected===null||version,'version_conflict');
+   if(!context)need((readVersion(scheduleId)?.ref.revision??null)===expected,'version_conflict');
+   return version;
+  });
+  return generateRecurrences({scope,schedule_id:scheduleId,definition_id:definitionId,base,coverage,rules,calendar});
+ }
+ function materializeSeries(scheduleId,generation,actions){
+  const ruleSteps=new Map();
+  for(const rule of generation.rules){
+   need(rule.steps.length===actions.size&&rule.steps.every(step=>actions.has(step.step_id)),'step');
+   const zone=calendar.resolve(rule.anchor_date+'T00:00:00.000',rule.time_zone).canonical_zone;
+   const prior=db.prepare('SELECT item_id,series_id,canonical_zone FROM schedule_series_identity WHERE schedule_id=? AND (item_id=? OR series_id=?)').all(scheduleId,rule.item_id,rule.series_id);
+   if(prior.length)need(prior.length===1&&prior[0].item_id===rule.item_id&&prior[0].series_id===rule.series_id&&prior[0].canonical_zone===zone,'occurrence_identity');
+   else{
+    need(!db.prepare('SELECT 1 FROM schedule_occurrence WHERE schedule_id=? AND item_id=?').get(scheduleId,rule.item_id),'occurrence_identity');
+    put(db.prepare('INSERT INTO schedule_series_identity VALUES(?,?,?,?)').run(scheduleId,rule.item_id,rule.series_id,zone));
+   }
+   ruleSteps.set(rule.item_id,rule.steps);
+  }
+  return generation.entries.filter(entry=>entry.state==='scheduled').map(entry=>{
+   const {key,state,...resolved}=entry;
+   // 内部主键前缀不属于人员可提交的 item_id，场次和历史仍共用同一个 occurrence_id 外键。
+   const record=occurrence(scheduleId,'!'+entry.logical_key_digest,'',key);
+   return {...resolved,...record,item_id:key.item_id,recurrence_key:key,step_windows:stepWindows(ruleSteps.get(key.item_id),actions,Date.parse(entry.nominal_utc))};
+  });
  }
  function request(authentication,scheduleId,input,operation,definitionId,write){
   need(id(scheduleId)&&id(definitionId)&&fields(input.context,'context_id,idempotency_key')&&id(input.context.context_id)&&id(input.context.idempotency_key),'request');
@@ -186,6 +222,9 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
   return freeze({admission,step_window:window,window_index});
  }
  return Object.freeze({
+  ...(seriesEnabled&&{previewRecurrences(authentication,{schedule_id,definition_id,expected_version,coverage,rules}){
+   return prepareSeries(authentication,schedule_id,definition_id,expected_version,coverage,rules);
+  }}),
   ...(calendar&&{resolveLocalTime(authentication,{definition_id,local_start,time_zone}){
    need(id(definition_id),'request');
    return writer(()=>{
@@ -295,8 +334,16 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
    const withDisplay=supportsDisplayVersions&&Object.hasOwn(input??{},'display_draft_ref');
    const keys=withDisplay?'context,definition_id,definition_version,display_draft_ref,expected_artifact_ref,expected_version,items':
     'context,definition_id,definition_version,expected_artifact_ref,expected_version,items';
-   need(fields(input,keys)&&revision(input.definition_version)&&nullableRevision(input.expected_version)&&Array.isArray(input.items)&&
-    (input.items.length>0||withDisplay)&&input.items.length<=256,'request');
+   const recurring=seriesEnabled&&Object.hasOwn(input??{},'recurrence');
+   need(fields(input,recurring?keys+',recurrence':keys)&&revision(input.definition_version)&&nullableRevision(input.expected_version)&&Array.isArray(input.items)&&
+    (input.items.length>0||withDisplay||recurring)&&input.items.length<=256,'request');
+   let generation;
+   if(recurring){
+    need(fields(input.recurrence,'coverage,preview_digest,rules')&&fields(input.context,'context_id,idempotency_key')&&id(input.context.context_id),'request');
+    const preview=prepareSeries(authentication,scheduleId,input.definition_id,input.expected_version,input.recurrence.coverage,input.recurrence.rules,input.context.context_id);
+    need(preview.preview_digest===input.recurrence.preview_digest,'version_conflict');
+    generation=preview.body;
+   }
    return writer(()=>request(authentication,scheduleId,input,'publishSchedule',input.definition_id,proof=>{
     const prior=readVersion(scheduleId),bound=definition(scheduleId);
     need((prior?.body.version??null)===input.expected_version&&(!bound||bound===input.definition_id),'version_conflict');
@@ -305,17 +352,27 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
     const draft=withDisplay?readDisplayDraft(db,scope,scheduleId):null;
     if(withDisplay)need(draft&&draft.body.definition_id===input.definition_id&&same(draft.ref,input.display_draft_ref),'version_conflict');
     else need(!prior?.body.display_draft_ref,'version_conflict');
+    need(!prior?.body.recurrence||generation,'version_conflict');
+    if(generation&&prior?.body.recurrence){
+     const floor=prior.body.recurrence.coverage;
+     need(generation.coverage.from_date>=floor.from_date&&generation.coverage.through_date>=floor.through_date,'version_conflict');
+    }
+    const itemIds=[...input.items.map(item=>item?.item_id),...(generation?.rules??[]).map(rule=>rule.item_id)];
     if(draft){
      const displayIds=new Set(draft.body.rows.map(row=>row.logical_item_id));
-     need(input.items.every(item=>!displayIds.has(item?.item_id)),'item');
+     need(itemIds.every(item=>!displayIds.has(item)),'item');
     }
-    const actions=input.items.length?actionSteps(publication):new Map();
-    need((!input.items.length||actions.size>0)&&actions.size<=256&&actions.size*input.items.length<=2048&&
-     new Set(input.items.map(item=>item?.item_id)).size===input.items.length,'capacity');
+    const actions=itemIds.length?actionSteps(publication):new Map();
+    const count=input.items.length+(generation?.entries.filter(e=>e.state==='scheduled').length??0);
+    need((!itemIds.length||actions.size>0)&&actions.size<=256&&count<=256&&actions.size*count<=2048&&
+     itemIds.every(id)&&new Set(itemIds).size===itemIds.length,'capacity');
     if(!bound)put(db.prepare('INSERT INTO schedule_identity VALUES(?,?)').run(scheduleId,input.definition_id));
+    if(seriesEnabled)for(const item of input.items)need(!db.prepare('SELECT 1 FROM schedule_series_identity WHERE schedule_id=? AND item_id=?').get(scheduleId,item.item_id),'occurrence_identity');
     const items=input.items.map(item=>resolveItem(item,actions,scheduleId)),version=next(prior?.body.version);
-    const body={format:draft?'leafseamer.schedule-version/2':'leafseamer.schedule-version/1',scope,schedule_id:scheduleId,version,definition_id:input.definition_id,
-     definition_version:input.definition_version,definition_artifact_ref:artifact,calendar_profile_ref:items.some(item=>Object.hasOwn(item,'time_zone'))?namedCalendarRef:calendarRef,items,authorization:proof};
+    if(generation)items.push(...materializeSeries(scheduleId,generation,actions));
+    const body={format:generation?'leafseamer.schedule-version/3':draft?'leafseamer.schedule-version/2':'leafseamer.schedule-version/1',scope,schedule_id:scheduleId,version,definition_id:input.definition_id,
+     definition_version:input.definition_version,definition_artifact_ref:artifact,calendar_profile_ref:generation||items.some(item=>Object.hasOwn(item,'time_zone'))?namedCalendarRef:calendarRef,items,authorization:proof};
+    if(generation)body.recurrence=generation;
     if(draft)Object.assign(body,{display_draft_ref:draft.ref,display_row_count:draft.body.rows.length,display_rows_digest:digest(draft.body.rows)});
     body.plan_digest=planDigest(body);
     const text=canonical(body),checksum=digest(body);

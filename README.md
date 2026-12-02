@@ -646,3 +646,19 @@ Schema 38 支持原子受理记录。受理事务将场次、激活修订、排�
 发布时，在原定时项上提供相同的 `time_zone`、`local_start` 和所选候选的 `offset`、`resolution_digest`。错配返回 HTTP 422。服务保存所选偏移、批准的 UTC 和逐步窗口，重开和执行沿用已发布结果。固定偏移项仍只需原来的 `local_start` 和 `offset`，可以和命名时区项一起发布。
 
 安装包内置 IANA 2026f 的偏移区间及别名，支持 1970 至 2099 年的本地日期。运行时校验数据摘要。维护者可在具有 `zic`、`zdump` 的构建环境用 `python3 scripts/build-schedule-calendar.py /usr/share/zoneinfo/tzdata.zi src/schedule-zones-2026f.json` 从指定摘要的公共领域数据重建。此入口处理单次场次。
+
+## 重复排期的预览与发布
+
+显式迁移至 Schema 57 后，本机排期接口提供 `preview-recurrences`。请求包含目标 `schedule_id`、`definition_id`、`expected_version`（首次为 null）、`coverage` 和 `rules`。预览要求目标定义的排期读取权。覆盖首尾均计入，最多 366 天。每版最多 32 条规则，每条最多 16 个日内时段，候选总数（含例外与夏令时跳过）最多 256，超限须缩短范围。
+
+以下是一条按当地时间每周一、三、五播出的规则。时段 ID 随节目保留，调整播出时刻时继续使用同一 ID。星期从周一的 1 到周日的 7。重复周以锚点所在的 ISO 周为第一周。
+
+```json
+{"item_id":"news","series_id":"evening-news","anchor_date":"2027-01-01","end_date":null,"interval":1,"pattern":{"frequency":"weekly","weekdays":[1,3,5]},"time_zone":"America/New_York","overlap":"later","slots":[{"slot_id":"evening","local_time":"18:30:00.000"}],"exception_dates":["2027-01-01"],"steps":[{"step_id":"first","role":"on_air","start_offset_ms":0,"latest_start_offset_ms":1500}]}
+```
+
+其他模式为 `{"frequency":"daily"}`、`{"frequency":"monthly","day":31}`、`{"frequency":"monthly","ordinal":-1,"weekday":5}` 和 `{"frequency":"yearly","month":2,"day":29}`。按月的 ordinal 取 1 至 5 或 -1（最后一次）。月末缺日、平年缺闰日直接跳过。例外日期及夏令时跳跃会在候选中分别标为 `exception`、`gap`。重复时刻按明确选择的 `earlier` 或 `later` 只生成一次。
+
+`coverage` 示例为 `{"from_date":"2027-03-01","through_date":"2027-03-31"}`。检查响应中的每次 UTC、跳过原因、相对基准版本的新增／改变／移除项及同一 UTC 的时段冲突。发布时，在原 `publish` 的 `version` 中添加 `recurrence`，包含原样的 `coverage`、`rules` 和返回的 `preview_digest`；`items` 仍用于一次项，可以为空。重复版本保留预览和逻辑键。发布与激活分别操作。
+
+每个版本只覆盖已确认的区间。延展时重新预览、发布并激活，区间首尾不得倒退。已有时段改时后沿用原场次身份与消费记录。要明确移除全部规则，请用空规则列表预览并提交。已登记的项目与系列、规范时区绑定，变更这些身份需要单独处理。
