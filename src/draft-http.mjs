@@ -288,6 +288,14 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    else if(req.url===runApprovalPath)value=await manageRunApproval(handle,body);
    else if(req.url===schedulePath)value=manageSchedule(handle,body);
    else value=body.operation==='inspect'?authorization.get(handle,body.request.principal_id):authorization.replace(handle,body.request);
+   if(req.url===eventBindingPath&&body.operation==='prepare-publication-policy'&&req.headers.accept==='application/octet-stream'){
+    if(closed||res.destroyed)return;
+    const file=Buffer.from(value.approval_json,'utf8');
+    res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':file.length,
+     'Content-Disposition':'attachment; filename="publication-policy.json"','X-LeafSeamer-Approval-SHA256':value.approval_sha256,
+     'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',Connection:'close'});
+    res.end(file);return;
+   }
    replyLocal(req.url===runApprovalPath&&['resume','start-recovery-execution'].includes(body.operation)?202:200,{result:value});
   }catch(error){
    observe(error);if(typeof error==='number'){empty(res,error);return;}

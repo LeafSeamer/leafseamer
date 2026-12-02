@@ -363,7 +363,24 @@ Schema 5 的已配置 HTTPS 入口支持 product9 `createRun` 和 `getRun`。创
 
 准备事件年龄策略时，调用者须对每个来源所属的定义有读取权限。Seamer 逐项向配对的 Controller 复核事件登记和设备目录，按来源身份排序，并在返回前再次检查批准修订。来源重复、批准已撤销或登记发生变化时，整个请求失败。有效期使用纳秒十进制字符串，`max_age_ms` 为非负整数，`max_condition_nodes` 的范围为 1 至 1048576。
 
-成功时，`result.policy_ref` 标识本次策略，`result.approval_json` 是供部署人员审阅的完整策略文件内容。将该字符串按 UTF-8 原样保存，无 BOM 和末尾换行，再用 `result.approval_sha256` 核对文件。当前安装继续使用已经选定的策略，启用新文件需要单独的部署操作。
+**下载供审阅的策略文件。** 在 Seamer 的本机回环入口调用同一操作，发送 `Accept: application/octet-stream`。成功响应的正文是策略文件的精确 UTF-8 字节，`X-LeafSeamer-Approval-SHA256` 给出整份文件的摘要。默认 JSON 响应仍提供 `approval_json`、`approval_sha256` 和 `policy_ref`。
+
+下面的 Linux 示例使用当前目录中的 `ca.pem`、本机人员认证头文件和规范 JSON 请求文件。`authorization.headers` 由当前操作员保管，内容为定向该 Seamer 的 `Authorization: Bearer <token>`。`policy-request.json` 包含 `operation` 和 `request`，其内容使用上表列出的 `prepare-publication-policy` 字段。每次下载使用新的审阅目录。
+
+```sh
+review_dir=$(mktemp -d) || exit 1
+curl --fail --silent --show-error --tlsv1.3 --cacert ca.pem \
+  --header @authorization.headers --header 'Content-Type: application/json' \
+  --header 'Accept: application/octet-stream' --data-binary @policy-request.json \
+  --dump-header "$review_dir/headers" --output "$review_dir/publication-policy.json" \
+  https://127.0.0.1:8444/auth/local-event-bindings/v1 || exit 1
+expected=$(awk 'tolower($1)=="x-leafseamer-approval-sha256:" {sub(/\r$/, "", $2); print $2}' "$review_dir/headers")
+actual=$(sha256sum "$review_dir/publication-policy.json") || exit 1
+test "$expected" = "sha256:${actual%% *}" || exit 1
+printf '%s  %s\n' "$expected" "$review_dir/publication-policy.json"
+```
+
+审阅时核对 HTTP 200、响应类型、文件摘要与响应头中的摘要，再检查策略所绑定的服务、数据库、登记、年龄上限和有效期。部署时单独选用审阅过的文件及其摘要。
 
 停机后执行 `leafseamer migrate-storage --data-dir <绝对路径> --to-revision 12`，可让已撤销的事件或设备绑定触发关联运行批准的保护通知。迁移以原制品记录的精确引用建立索引，并保留原批准、撤销和回执。启动后，Seamer 从账本恢复待处理撤销，复核原件后将受影响的运行批准及逐目标通知同事务入队。原批准及请求仍可查回。Controller 的回执确认已持久拒绝批准身份，设备资源保护保持待完成。普通启动不自动迁移。
 
