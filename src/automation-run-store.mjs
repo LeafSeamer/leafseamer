@@ -443,7 +443,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   currentPairingInTransaction(original.body.pairing_ref);
   return adoptSubmission(original,reply);
  }
- async function readAndAdoptTerminal(executionId,stepId,running){
+ async function readAndAdoptTerminal(executionId,stepId,running,settlementEvidence=null){
   const slot=submissionSlot(executionId,stepId);
   if(submitting.has(slot))return;
   submitting.add(slot);
@@ -471,7 +471,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
      owner.protect(executionId,'execution_runtime_unavailable');
     return {recovered,success:outcome==='succeeded'};
    });
-   if(result?.recovered&&result.success)queueRecoveryDispatch(executionId);
+   if(result?.recovered&&result.success)queueRecoveryDispatch(executionId,null,settlementEvidence);
    return Boolean(result);
   }catch{
    // 配对变化、连接中断或落账失败均保留待核对项。查原不重发原动作。
@@ -1328,15 +1328,18 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   need(proof.actor.principal_kind==='human','local_authorization_human');
   const run=currentRun(original);
   need(run.lifecycle==='paused'&&run.active_execution_id===(reservation?.operation.new_execution_id??executionId),'run_recovery_execution_conflict');
-  const value=executions.read(executionId),registered=arm.forRun(run);
+  // 只读核对也接受已开始的恢复执行；预览和预留继续要求原触发执行。
+  const recovered=recoveryDispatch&&!reservation&&previewRevision===null&&run.active_operation_id?readRecoveryDispatch(executionId):null;
+  const value=recovered??executions.read(executionId),registered=arm.forRun(run);
   const sourceGeneration=reservation?value?.execution.arm_generation:run.arm_generation;
   if(reservation)need(same(reservation.operation_ref,recoveries.active(runId)?.operation_ref)&&
    same(value?.execution_ref,reservation.operation.source_execution_ref)&&run.active_operation_id===reservation.operation.operation_id&&
    run.arm_generation===reservation.operation.recovery_generation,'run_recovery_execution_conflict');
-  need(value&&registered&&value.execution.run_id===runId&&value.execution.arm_generation===sourceGeneration&&
-   value.execution.activation_slot.active_operation_id===registered.operation.operation_id&&!executionCommits.read(executionId),
+  need(value&&registered&&value.execution.run_id===runId&&value.execution.arm_generation===sourceGeneration,'run_recovery_execution_conflict');
+  if(recovered)need(recovered.recovery.operation.operation_id===run.active_operation_id&&!recovered.completion,'run_recovery_execution_conflict');
+  else need(value.execution.activation_slot.active_operation_id===registered.operation.operation_id&&!executionCommits.read(executionId),
    'run_recovery_execution_conflict');
-  const approval_ref=registered.operation.approval_ref;
+  const approval_ref=recovered?.started.start.approval_ref??registered.operation.approval_ref;
   const protection=approvals.recoveryProtectionInTransaction(run,approval_ref,sourceGeneration);
   let previewBasis;
   if(previewRevision!==null){
@@ -1354,7 +1357,8 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
     unresolved_latch_ids:run.pause_latches.filter(id=>id!==executionId&&id!==protection?.operation_ref.object_id)};
   }
   const commands=[];
-  const steps=value.steps.flatMap(({plan,submission})=>{
+  const steps=value.steps.flatMap(step=>{
+   const {plan}=step,submission=step.item?.decision==='retain_success'?step.source_step.submission:step.submission;
    if(plan.payload.kind!=='action')return [];
    const {controller_scope,device_action}=plan.payload.binding.target;
    const terminal=submission?.terminal;
@@ -1385,7 +1389,9 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   if(adjudication.decision==='rejected')return {...step,state:'rejected',adjudication_ref:adjudication.commit_ref};
   return resource?{...step,state:resource.status,resource}:{...step,state:'unconfirmed'};
  }
- async function observeRecoveryProtection(authentication,runId,executionId,{includeResources=false,previewRevision=null,finish=null,reservation=null}={}){
+ async function observeRecoveryProtection(authentication,runId,executionId,{
+  includeResources=false,previewRevision=null,finish=null,reservation=null,observePreparations=null
+ }={}){
   checked('LifecycleId',runId);checked('LifecycleId',executionId);
   function capture(){
    const snapshot=recoveryEvidenceInTransaction(authentication,runId,executionId,includeResources,previewRevision,reservation),protection=snapshot.evidence.observed_protection;
@@ -1410,7 +1416,10 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    const body=command.submission?.body;
    reads.push(()=>observe(readAutomationCommandResource,command.paired?body.pairing_ref:null,body?.request));
   }
-  const replies=await inBatches(reads,read=>read());
+  const [replies,preparations]=await Promise.allSettled([inBatches(reads,read=>read()),observePreparations?.()]);
+  if(preparations.status==='rejected')throw preparations.reason;
+  if(replies.status==='rejected')throw replies.reason;
+  const observed=replies.value;
   const readySourceIds=[...new Set((initial.previewBasis?.sources??[])
    .filter(item=>item.state==='synchronized').map(item=>item.source.baseline_ref.apply_id))];
   const sourceTransports=new Map(await inBatches(readySourceIds,async id=>{
@@ -1421,7 +1430,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    const current=capture();
    need(same(initial,current),'run_recovery_execution_conflict');recheckTime();
    const targets=(current.evidence.observed_protection?.targets??[]).map(({target_scope,receipt_ref},index)=>{
-    const reply=replies[index];
+    const reply=observed[index];
     if(!reply)return {target_scope,state:'unavailable'};
     const matched=receipt_ref?.kind==='run_approval_protection_receipt'&&reply.completion?.receipt_id===receipt_ref.object_id&&
      digest(reply.completion)===receipt_ref.digest;
@@ -1431,7 +1440,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    const protectionVerified=targets.length>0&&targets.every(item=>item.state==='verified');
    const result={...current.evidence,current_protection:{state:protectionVerified?'verified':'unconfirmed',targets}};
    if(!includeResources)return result;
-   const steps=current.commands.map((command,index)=>recoveryCommandResource(command,replies[targets.length+index]));
+   const steps=current.commands.map((command,index)=>recoveryCommandResource(command,observed[targets.length+index]));
    const protectionTargets=current.evidence.observed_protection?.targets??[];
    const resourcesVerified=steps.every(step=>['not_submitted','rejected','never_acquired','released'].includes(step.state));
    const allCovered=steps.every(step=>protectionTargets.some(target=>same(target.target_scope,step.controller_scope)&&target.device_ids?.includes(step.device_id)));
@@ -1453,7 +1462,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
     protectedScopes.length===snapshot.target_scopes.length&&snapshot.target_scopes.every(scope=>protectedScopes.some(target=>same(target,scope)))&&
     sources.every(hasCurrentSourceContinuity)&&items.every(item=>item.decision!=='stop');
    const mode=!ready?'blocked':items.every(item=>item.decision==='retain_success')?'reconcile_commit':'execute';
-   return finish(snapshot,{mode,items,target_scopes:snapshot.target_scopes},current.proof,start,recheckTime());
+   return finish(snapshot,{mode,items,target_scopes:snapshot.target_scopes},current.proof,start,recheckTime(),sourceTransports,preparations.value);
   });
  }
  function recoveryPreviewInTransaction(authentication,runId,reference){
@@ -1543,10 +1552,11 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   const run=proposalRun(runId),proof=authorize(authentication,'getRun',run.definition_id,null);
   need(proof.actor.principal_kind==='human','local_authorization_human');return proof;
  }
- function recoveryApprovalBasis(run){
+ function recoveryApprovalBasis(run,current=null){
   const reserved=recoveries?.active(run.run_id);
   if(!reserved)return null;
-  const current=currentRun(run),{operation,operation_ref}=reserved;
+  current??=currentRun(run);
+  const {operation,operation_ref}=reserved;
   need((current.lifecycle==='paused'||recoveryDispatch&&current.lifecycle==='running')&&current.active_operation_id===operation.operation_id&&
    current.active_execution_id===operation.new_execution_id&&!current.dispatch_eligible,'run_recovery_approval_changed');
   const {preview}=recoveryPreviews.read(operation.preview_ref);
@@ -1558,8 +1568,8 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   return original;
  }
  function recoveryPreparationState(original){
-  const {operation,operation_ref}=original,run=currentRun(proposalRun(operation.run_id));
-  const basis=recoveryApprovalBasis(proposalRun(run.run_id));
+  const {operation,operation_ref}=original,created=proposalRun(operation.run_id),run=currentRun(created);
+  const basis=recoveryApprovalBasis(created,run);
   const {mode}=original.execution;
   need(same(basis?.operation_ref,operation_ref)&&(mode==='execute'||recoveryCommits&&mode==='reconcile_commit')&&
    slotFor(run.definition_id).active_run_id===run.run_id,'run_recovery_preparation_changed');
@@ -1719,7 +1729,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   return {body,beforeSend(){const current=writer(read);need(same(body,current),'run_recovery_preparation_changed');return current;}};
  }
  let pendingRecoveryBindings=0;
- async function qualifyRecoveryExecution(authentication,runId,operationId,contextId,selection){
+ async function qualifyRecoveryExecution(authentication,runId,operationId,contextId,selection,onStart=null){
   for(const id of [runId,operationId,contextId])checked('LifecycleId',id);
   function readSelection(original,registration){
    const bound=recoveryPreparations.binding(original,registration);
@@ -1750,13 +1760,15 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   try{
    const requests=captured.grants.map(({lookup,receipt_ref,grant_ref})=>({lookup,receipt_ref,grant_ref}));
    const targets=requests.map((request,index)=>({request,pair:captured.pairs[index]}));
-   const observations=await inBatches(targets,async({request,pair})=>{
-    try{return await observeRecoveryPreparation(pair.binding_id,structuredClone(request));}
-    catch{need(false,'run_recovery_preparation_ineligible');}
-   });
-   return await observeRecoveryProtection(authentication,runId,captured.original.operation.source_execution_ref.object_id,{
+   let startEvidence=null;
+   const committed=await observeRecoveryProtection(authentication,runId,captured.original.operation.source_execution_ref.object_id,{
     includeResources:true,previewRevision:captured.run.revision,reservation:captured.original,
-    finish(snapshot,plan){
+    // 新准备资格与旧执行的保护和资源证明独立读取，提交前仍共同复核。
+    observePreparations:()=>inBatches(targets,async({request,pair})=>{
+     try{return await observeRecoveryPreparation(pair.binding_id,structuredClone(request));}
+     catch{need(false,'run_recovery_preparation_ineligible');}
+    }),
+    finish(snapshot,plan,_proof,_start,_now,sourceTransports,observations){
      const current=capture();
      if(current.existing)return current.existing;
      need(same(current,captured)&&digest(snapshot)===current.original.operation.baseline_snapshot_digest&&
@@ -1788,7 +1800,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
      const committed=bound?recoveryPreparations.recordStart(original,bound,{
       ...common,format:'leafseamer.recovery-start/1',binding_ref:bound.binding_ref,previous_run_revision:run.revision,
       run_revision:nextExecutionRevision(run.revision),slot_revision:original.operation.committed_slot_revision,
-      state:'start_recorded',steps:recoveryStartSteps(original,registration,grants)
+      state:'start_recorded',steps:recoveryStartSteps(original,registration,grants,executions.read(original.operation.source_execution_ref.object_id))
      }):recoveryPreparations.bind(original,registration,{
       ...common,format:'leafseamer.recovery-execution-binding/1',run_revision:run.revision,
       registration_digest:digest(registration),plan_digest:original.operation.plan_digest,grants
@@ -1803,10 +1815,15 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
       recoveryPreparations.advanceStart(committed.start,runId);
       const after=verify();
       need(after.deadline===deadline&&same(after.qualifications,qualifications),'run_recovery_preparation_changed');
+      if(onStart)startEvidence={start_ref:committed.start_ref,sourceTransports,grants:new Map(targets.map(({request,pair},index)=>[
+       request.lookup.preparation_id,{request,pairing_ref:pairingReference(pair),proof:observations[index]}
+      ]))};
      }
      return committed;
     }
    });
+   if(startEvidence)onStart(startEvidence);
+   return committed;
   }catch(error){
    const prior=writer(()=>{
     const proof=visibleRecovery(authentication,runId),original=reservedRecovery(runId,operationId);
@@ -1817,8 +1834,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    throw error;
   }finally{pendingRecoveryBindings--;}
  }
- function recoveryStartSteps(original,registration,grants){
-  const previous=executions.read(original.operation.source_execution_ref.object_id);
+ function recoveryStartSteps(original,registration,grants,previous){
   const {mode,items}=original.plan;
   need(same(previous?.execution_ref,original.operation.source_execution_ref)&&items.length===previous.steps.length&&
    (mode==='execute'&&previous.execution.origin_kind==='trigger'||recoveryCommits&&mode==='reconcile_commit'&&
@@ -1844,8 +1860,9 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   need(fields(binding_ref,'digest,kind,object_id,revision,scope')&&binding_ref.kind==='recovery_execution_binding'&&
    binding_ref.revision==='1'&&same(binding_ref.scope,scope),'run_recovery_preview_reference');
   checked('LifecycleId',binding_ref.object_id);checked('LifecycleDigest',binding_ref.digest);
-  const result=await qualifyRecoveryExecution(authentication,runId,operationId,context_id,binding_ref);
-  if(recoveryDispatch&&result.start.service_boot_id===bootId)queueRecoveryDispatch(result.start.execution_ref.object_id);
+  let evidence=null;
+  const result=await qualifyRecoveryExecution(authentication,runId,operationId,context_id,binding_ref,value=>{evidence=value;});
+  if(recoveryDispatch&&result.start.service_boot_id===bootId)queueRecoveryDispatch(result.start.execution_ref.object_id,evidence);
   return result;
  }
  function readRecoveryDispatch(executionId){
@@ -1856,7 +1873,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   if(!started)return null;
   const {operation}=recovery,{start,start_ref}=started,previous=executions.read(operation.source_execution_ref.object_id);
   need(same(previous?.execution_ref,operation.source_execution_ref)&&
-   same(start.steps,recoveryStartSteps(recovery,registration,bound.binding.grants)),'run_recovery_dispatch_integrity');
+   same(start.steps,recoveryStartSteps(recovery,registration,bound.binding.grants,previous)),'run_recovery_dispatch_integrity');
   const steps=start.steps.map((item,index)=>{
    const source_step=previous.steps[index],{plan:source_step_plan,prepared_parameters:source_parameters}=source_step;
    const plan={...source_step_plan,execution_id:executionId};
@@ -1899,15 +1916,16 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    same(resolveAutomationSourcesInTransaction(dependencies.body.dependencies.inputs),snapshot.sources.map(({transport,...item})=>item)),
    'run_recovery_dispatch_changed');
   assertArmSourceTransports(snapshot.sources,transports);
+  return {run,approval};
  }
  const runningRecoveryDispatch=new Set();
  const recoveryDispatchLive=()=>executionScheduling&&isOpen()&&db.open;
- function queueRecoveryDispatch(id){
+ function queueRecoveryDispatch(id,startEvidence=null,settlementEvidence=null){
   if(!recoveryDispatchLive()||runningRecoveryDispatch.has(id))return;
   runningRecoveryDispatch.add(id);
   queueMicrotask(async()=>{
    let wait=null;
-   try{if(recoveryDispatchLive())wait=await dispatchRecovery(id);}
+   try{if(recoveryDispatchLive())wait=await dispatchRecovery(id,startEvidence,settlementEvidence);}
    catch(error){
     const reason=error.code==='delay_window_expired'?error.code:'recovery_dispatch_unavailable';
     if(recoveryDispatchLive())try{writer(()=>recoveryDispatch.protect(id,reason));}catch{}
@@ -1922,29 +1940,25 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    }
   });
  }
- function scheduleRecoveryTerminal(id,stepId){
+ function scheduleRecoveryTerminal(id,stepId,settlementEvidence){
   const running=()=>executionScheduling&&isOpen()&&db.open;
   if(!running())return;
   clearTimeout(delayTimers.get(id));
   const timer=setTimeout(async()=>{
    delayTimers.delete(id);
-   if(!running()||await readAndAdoptTerminal(id,stepId,running))return;
+   if(!running()||await readAndAdoptTerminal(id,stepId,running,settlementEvidence))return;
    try{
     const pending=writer(()=>{
      const {value,submission}=recordedSubmission(id,stepId);
      if(value.protection||submission.terminal)return false;
      recoveryDispatchClock(value);return true;
     });
-    if(pending)scheduleRecoveryTerminal(id,stepId);
+    if(pending)scheduleRecoveryTerminal(id,stepId,settlementEvidence);
    }catch{}
   },100).unref();
   delayTimers.set(id,timer);
  }
- async function settleRecovery(initial){
-  const {execution,execution_ref,recovery,registration,started,source}=initial;
-  const {execution_id:id,run_id}=execution,{operation,operation_ref}=recovery,{start,start_ref}=started;
-  const {snapshot}=writer(()=>recoveryPreviews.read(operation.preview_ref).preview);
-  const bundle=publications.prepareExecutionProgram(snapshot.definition_id,snapshot.definition_version),{publication}=bundle;
+ async function observeRecoverySettlement({execution,registration},snapshot){
   const targets=execution.grant_basis.map(({lookup,receipt_ref,grant_ref,pairing_ref},index)=>({
    request:{lookup,receipt_ref,grant_ref},pairing_ref,plan:registration.plans[index]
   }));
@@ -1952,13 +1966,33 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    inBatches(targets,({request,pairing_ref})=>observeRecoveryPreparation(pairing_ref.id,structuredClone(request))),
    readArmSourceTransports(snapshot.sources)
   ]);
+  return {targets,observations,transports};
+ }
+ async function settleRecovery(initial,settlementEvidence){
+  const {execution,execution_ref,recovery,registration,started,source}=initial;
+  const {execution_id:id,run_id}=execution,{operation,operation_ref}=recovery,{start,start_ref}=started;
+  const {snapshot}=writer(()=>{
+   recoveryStartClock(start);
+   return recoveryPreviews.read(operation.preview_ref).preview;
+  });
+  const bundle=publications.prepareExecutionProgram(snapshot.definition_id,snapshot.definition_version),{publication}=bundle;
+  let observed=same(settlementEvidence?.start_ref??null,start_ref)?await settlementEvidence.pending:null;
+  if(observed)try{writer(()=>{
+   recoveryStartClock(start);
+   assertArmSourceTransports(snapshot.sources,observed.transports);
+   need(observed.observations.every(proof=>proof.assertCurrentInTransaction()===true),'execution_commit_grant');
+  });}catch(error){
+   if(!['snapshot_confirmation_observation_expired','peer_pairing_preparation_expired'].includes(error.code))throw error;
+   observed=null;
+  }
+  observed??=await observeRecoverySettlement(initial,snapshot);
+  const {targets,observations,transports}=observed;
   if(!recoveryDispatchLive())return;
   writer(()=>{
    const value=readRecoveryDispatch(id);
    if(value?.completion)return;
    need(value&&!value.protection&&same(value.execution_ref,execution_ref)&&same(value.started,started),'execution_commit_changed');
-   assertRecoveryDispatchBasis(value,snapshot,transports);
-   const {run,approval}=recoveryPreparationState(recovery);
+   const {run,approval}=assertRecoveryDispatchBasis(value,snapshot,transports);
    const evidence=recoveryCompletionEvidence(value.steps),slot=slotFor(run.definition_id);
    need(evidence&&run.active_execution_id===id&&run.active_operation_id===operation.operation_id&&
     run.arm_generation===start.arm_generation&&slot.active_run_id===run_id&&
@@ -1998,7 +2032,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    verify(clock);
   });
  }
- async function dispatchRecovery(id){
+ async function dispatchRecovery(id,startEvidence,settlementEvidence){
   const initial=writer(()=>{
    const value=readRecoveryDispatch(id);
    if(!value||value.completion||value.protection||value.execution.service_boot_id!==bootId||
@@ -2022,7 +2056,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    return {wait};
   });
   if(!initial)return;
-  if(initial.settle)return settleRecovery(initial.value);
+  if(initial.settle)return settleRecovery(initial.value,settlementEvidence);
   if(!initial.step)return initial.wait;
   const {recovery,registration,execution,execution_ref,started}=initial.value,stepId=initial.step.plan.step_id;
   const {snapshot}=writer(()=>recoveryPreviews.read(recovery.operation.preview_ref).preview);
@@ -2032,7 +2066,23 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   const request={lookup:grant.lookup,receipt_ref:grant.receipt_ref,grant_ref:grant.grant_ref};
   const bundle=publications.prepareExecutionProgram(snapshot.definition_id,snapshot.definition_version),publication=bundle.publication;
   const {compiled}=publication;
-  const [proof,transports]=await Promise.all([observeRecoveryPreparation(grant.pairing_ref.id,structuredClone(request)),readArmSourceTransports(snapshot.sources)]);
+  const evidence=same(startEvidence?.start_ref??null,started.start_ref)?startEvidence:null;
+  const prior=evidence?.grants.get(request.lookup.preparation_id);
+  let proof;
+  if(prior&&same(prior.request,request)&&same(prior.pairing_ref,grant.pairing_ref)){
+   try{if(writer(()=>prior.proof.assertCurrentInTransaction()===true))proof=prior.proof;}
+   catch(error){if(error.code!=='peer_pairing_preparation_expired')throw error;}
+  }
+  let transports=evidence?.sourceTransports;
+  if(transports)try{writer(()=>assertArmSourceTransports(snapshot.sources,transports));}
+  catch(error){
+   if(error.code!=='snapshot_confirmation_observation_expired')throw error;
+   transports=null;
+  }
+  [proof,transports]=await Promise.all([
+   proof??observeRecoveryPreparation(grant.pairing_ref.id,structuredClone(request)),
+   transports??readArmSourceTransports(snapshot.sources)
+  ]);
   if(!recoveryDispatchLive())return;
   const qualified=proof.original;
   need(qualified.state==='eligible'&&same(qualified.request,request),'run_recovery_preparation_ineligible');
@@ -2051,10 +2101,10 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    }
   }
   const deadline=String(deadlines.reduce((a,b)=>a<b?a:b));
-  function current(){
+  function current(sourceTransports=transports){
    const value=readRecoveryDispatch(id),step=value?.steps.find(candidate=>candidate.plan.step_id===stepId);
    need(recoveryDispatchLive()&&value&&!value.protection&&same(value.execution_ref,execution_ref)&&step,'run_recovery_dispatch_changed');
-   assertRecoveryDispatchBasis(value,snapshot,transports);
+   assertRecoveryDispatchBasis(value,snapshot,sourceTransports);
    bundle.assertOriginalInTransaction();
    need(same(publication.result.artifact_ref,execution.artifact_ref)&&proof.assertCurrentInTransaction()===true,'run_recovery_dispatch_changed');
    const pair=armPlanPair(plan),clock=recoveryDispatchClock(value);
@@ -2065,21 +2115,19 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    need(evidence,'run_recovery_dispatch_changed');
    return {value,step,clock,evidence,pair};
   }
-  const actualGrant=writer(()=>{
-   current();return recoveryPreparations.received(plan).original.record.applied_receipt.grant;
-  });
   const source=initial.step.source_parameters;
+  const {actualGrant,trigger}=writer(()=>{
+   const {value}=current(),actualGrant=recoveryPreparations.received(plan).original.record.applied_receipt.grant;
+   if(source)return {actualGrant,trigger:null};
+   const event=readRecoveryDispatchOrigin(value.source.receive_cursor);
+   need(event.origin_digest===value.source.origin_digest,'execution_action_origin');
+   return {actualGrant,trigger:event.origin};
+  });
   let result;
   if(source){
    need(source.ref.digest===initial.step.item.parameters_digest,'run_recovery_dispatch_parameters');
    result=source.body;
   }else{
-   const trigger=writer(()=>{
-    current();
-    const event=readRecoveryDispatchOrigin(initial.value.source.receive_cursor);
-    need(event.origin_digest===initial.value.source.origin_digest,'execution_action_origin');
-    return event.origin;
-   });
    const snapshots=eventInputSnapshots(compiled.compiled.input_bindings,trigger),stepPlan=compiled.stepPlan(stepId);
    need(stepPlan&&evaluateExpression(stepPlan.guard,snapshots).value===true,'execution_action_guard');
    result=await compiled.parameterExecution({snapshots,schemas:parameterSchemas(publication)}).resolve(stepId);
@@ -2105,24 +2153,50 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    return {...recorded,attempt:ledger.attempt(value,step,clock)};
   });
   const slot=submissionSlot(id,stepId);submitting.add(slot);
-  actionReaders.set(id,(bindingId,socket,input)=>{
+  let sourceRefresh=null;
+  actionReaders.set(id,async(bindingId,socket,input)=>{
+   need(same(input,original.body.request.action),'execution_action_binding');
+   let sourceTransports=transports;
    const verify=()=>writer(()=>{
-    const {value,step,clock,evidence,pair}=current(),paired=authorizeControllerPeerInTransaction(bindingId,socket);
-    need(same(input,original.body.request.action)&&same(step.submission?.attempt,original.attempt)&&
-     same(pair,paired.record)&&same(peerScope(paired.peer),grant.lookup.controller_scope)&&
+    const paired=authorizeControllerPeerInTransaction(bindingId,socket);
+    need(same(peerScope(paired.peer),grant.lookup.controller_scope),'execution_action_binding');
+    const {value,step,clock,evidence,pair}=current(sourceTransports);
+    need(same(step.submission?.attempt,original.attempt)&&same(pair,paired.record)&&
      same(step.ready.body.command_terminal_refs,evidence.terminals)&&same(step.prepared_parameters.body.delay_window_refs,evidence.windows),'execution_action_binding');
     recoveryDispatch.checkClock(value,step,clock,original.attempt.clock);
     return {execution,step_plan:step.plan,step_ready:step.ready,parameters:step.prepared_parameters,eligible_before_ns:deadline,
      recovery:{binding:initial.value.bound.binding,start:started.start,source_step_plan:step.source_step_plan,source_parameters:step.source_parameters}};
    });
-   const body=verify();
+   let body;
+   try{body=verify();}
+   catch(error){
+    if(error.code!=='snapshot_confirmation_observation_expired')throw error;
+    // 新读回只确认原来源的同一代际和游标，动作与准备的原截止继续由 current 校验。
+    const refreshed=await sourceRefresh;
+    if(refreshed){
+     sourceTransports=refreshed;
+     try{body=verify();}
+     catch(error){if(error.code!=='snapshot_confirmation_observation_expired')throw error;}
+    }
+    if(!body){
+     sourceTransports=await readArmSourceTransports(snapshot.sources);
+     body=verify();
+    }
+   }
    return {body,beforeSend(){const latest=verify();need(same(body,latest),'execution_action_binding');return latest;}};
   });
   try{
    writer(()=>need(same(current().step.submission?.attempt,original.attempt),'execution_submission_changed'));
+   // 恢复开始前取得的确认可能在对端回读阶段到期。并行读新确认不授予提交或派发资格。
+   if(evidence?.sourceTransports===transports)sourceRefresh=readArmSourceTransports(snapshot.sources).catch(()=>null);
    const reply=await submitAutomationCommand(grant.pairing_ref.id,structuredClone(original.body.request));
    const adopted=isOpen()&&db.open?writer(()=>adoptLookup(original,reply)):null;
-   if(adopted?.decision==='accepted')scheduleRecoveryTerminal(id,stepId);
+   if(adopted?.decision==='accepted'){
+    // 只有其余步骤证据已齐时，才在终态查回前并行取得一次结算观察。
+    const pendingSettlement=recoveryCommits&&recoveryCompletionEvidence(initial.value.steps.filter(step=>step.plan.step_id!==stepId))?
+     {start_ref:started.start_ref,pending:observeRecoverySettlement(initial.value,snapshot).catch(()=>null)}:null;
+    scheduleRecoveryTerminal(id,stepId,pendingSettlement);
+   }
   }catch{
    if(!isOpen()||!db.open)return;
    writer(()=>adoptSubmission(original,null));

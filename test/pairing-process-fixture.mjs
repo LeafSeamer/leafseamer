@@ -39,7 +39,7 @@ const id=()=>crypto.randomUUID(),cleanup=[],harness={after:fn=>cleanup.push(fn)}
 let api,transport,credential,app,controllerAuth,initialized=false;
 let gui=null,controllerOrigin=null,controllerIdentity=null;
 let seamerDirectory=null,seamerIssuer=null,seamerOptions=null,seamerPeers=null,appClosed=false;
-let seamerInitial=null,nativePeer=null;
+let seamerInitial=null,nativePeer=null,nativeResume=null;
 let firstProtectionReceipt=null,protectionBlocked=false,dropApprovalId=null;
 let controllerFixture=null,controllerTransportOptions=null,controllerPeers=null;
 let controllerApp=null,publication=null,bindingFixture=null,bindingAvailable=true,includeRunScopes=false,wireEndorsement=null;const bindingHandles=new Map();
@@ -146,7 +146,10 @@ async function initialize(input,native=null){
    input.executionSource?'32':native||armTarget?'27':firstEnrollment?'19':eventApprovals?'17':runTargets?'12':reconcileIngest?'5':snapshotIngest?'4':bindingRead?'3':'2');
   if(input.recoveryReconciliation&&!native){
    const db=new Database(path.join(directory,'seamer.sqlite'),{fileMustExist:true});
-   try{db.exec('CREATE TRIGGER test_original_execution_commit BEFORE INSERT ON automation_execution_commit BEGIN SELECT RAISE(IGNORE); END');}
+   try{
+    if(input.recoveryExecute)db.exec('CREATE TRIGGER test_omit_original_execution_anchor BEFORE INSERT ON automation_execution_anchor BEGIN SELECT RAISE(IGNORE); END');
+    else db.exec('CREATE TRIGGER test_original_execution_commit BEFORE INSERT ON automation_execution_commit BEGIN SELECT RAISE(IGNORE); END');
+   }
    finally{db.close();}
   }
   // 双端测试授时装配有固定时代偏移，年龄上限只用于这份临时安装批准。
@@ -210,12 +213,23 @@ async function initialize(input,native=null){
  return {device_id:bindingFixture?.input.device??null,pid:process.pid,identity,origin:transport.origin,configuration:transport.configuration,publicOrigin,apiOrigin,bindingId,principal_id:controllerAuth?.logged.session.principal_id??principal_id};
 }
 async function stop(){let failure;for(const fn of cleanup.reverse()){try{await fn();}catch(error){failure??=error;}}if(failure)throw failure;}
+async function launchNativeSeamer(reopen=false){
+ const {service_id,database_instance_id}=app.identity;
+ nativePeer=await startNativeReferenceEventPeer({packageRoot,assets:seamerInitial.nativeReferenceAssets,scope:{service_id,database_instance_id},canonical,digest,
+  clock:seamerInitial.referenceTimeline?openNativeClock():null,resume:nativeResume,reopen});
+ appClosed=false;
+}
 async function execute(command,value){
  if(command==='initialize')return initialize(value);
  assert.equal(initialized,true);
  if(nativePeer&&command==='close'){
   const [code,signal]=await nativePeer.close();assert.equal(code,0);assert.equal(signal,null);
   nativePeer=null;appClosed=true;return true;
+ }
+ if(command==='restartNativeRecovery'){
+  assert.ok(!nativePeer&&appClosed&&nativeResume&&seamerInitial.recoveryExecute);
+  await launchNativeSeamer(true);
+  return nativePeer.call('nativeReferenceStatus');
  }
  if(nativePeer&&command!=='shutdown'){
   const result=await nativePeer.call(command,value);
@@ -234,11 +248,9 @@ async function execute(command,value){
   assert.equal(result.status,0,result.stderr||result.error?.message);
   assert.equal(JSON.parse(result.stdout).authorization_id,authorizationId);
   if(seamerInitial.nativeReferenceAssets){
-   const {service_id,database_instance_id}=app.identity;
-   nativePeer=await startNativeReferenceEventPeer({packageRoot,assets:seamerInitial.nativeReferenceAssets,scope:{service_id,database_instance_id},canonical,digest,
-    clock:seamerInitial.referenceTimeline?openNativeClock():null,
-    resume:{input:seamerInitial,directory:seamerDirectory,priorPort,publicPort,bindingId:seamerOptions.publicApi.binding_id,
-     credentialId:seamerOptions.pairing.credential_id,peers:seamerPeers}});
+   nativeResume={input:seamerInitial,directory:seamerDirectory,priorPort,publicPort,bindingId:seamerOptions.publicApi.binding_id,
+    credentialId:seamerOptions.pairing.credential_id,peers:seamerPeers};
+   await launchNativeSeamer();
    harness.after(()=>nativePeer?.close());
    return nativePeer.call('stageImportedPairing',authorizationId);
   }

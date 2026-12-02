@@ -505,7 +505,9 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
   let recoveryCommand=null,recoveryAdjudication=null,recoveryCommandSocket=null,recoveryCommandCalls=0,recoveryCommandReads=0;
   const delayCommands=new Map();
   let triggerOriginal=null,returnRecoveryTerminal=false,returnFollowUpTerminal=false,afterWaitEvidence=null;
-  let recoveryGrantCurrent=true,recoveryGrantReads=0,loseRecoveryQualification=false;
+  let recoveryGrantCurrent=true,recoveryGrantReads=0,recoveryDispatchGrantReads=0,loseRecoveryQualification=false;
+  let settlementObservedBeforeTerminal=false;
+  let sourceTransportReads=0,expireActionTransportsThrough=0;
   let scheduledObservations=0,ordinaryObservations=0,schedulePeerReady=true;
   let commandSubmits=0,commandLookups=0,commandFound=false,sentCommand=null,savedAdjudication=null,terminalReply=null,terminalReads=0;
   const assembly={db,service:{...f.identity,schema_revision},bootId:boot,isOpen:()=>db.open,
@@ -521,7 +523,12 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
     if(!currentInitiator)throw Object.assign(Error('initiator withdrawn'),{code:'test_arm_initiator_withdrawn'});return epoch+500000000n;}},
    resolveAutomationSourcesInTransaction:()=>[sourceChanged?{...source,state:'desynchronized'}:
     pendingSource?{state:'baseline_required',source:pendingSource}:source],
-   prepareSourceTransport:async()=>({observation:{state:'ready',connection_generation:transportChanged?'2':'1',ack_cursor:ackCursor},assertCurrentInTransaction(){}}),
+   async prepareSourceTransport(){
+    const read=++sourceTransportReads;
+    return {observation:{state:'ready',connection_generation:transportChanged?'2':'1',ack_cursor:ackCursor},assertCurrentInTransaction(){
+     if(read<=expireActionTransportsThrough)throw Object.assign(Error('transport observation expired'),{code:'snapshot_confirmation_observation_expired'});
+    }};
+   },
    resolveDeviceActionsInTransaction(_id,actions){assert.equal(actions.length,1);return [{binding_id:actions[0].binding_id,controller_scope:target,device_action:action}];},
    currentPairingInTransaction(reference){assert.equal(reference.id,pairing.binding_id);return pairing;},
    sendArmPreparation(...args){return seamerTransport.submitRunPreparation(...args);},
@@ -529,7 +536,10 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
    observeArmPreparation(...args){return seamerTransport.prepareRunPreparationEligibility(...args);},
    sendRecoveryPreparation(...args){return seamerTransport.submitRecoveryPreparation(...args);},
    lookupRecoveryPreparation(...args){return seamerTransport.lookupRecoveryPreparation(...args);},
-   observeRecoveryPreparation(...args){return seamerTransport.prepareRecoveryPreparationEligibility(...args);},
+   observeRecoveryPreparation(...args){
+    if(commandCase==='recovery_dispatch'&&runs.get(null,recoverySubmission.run_id).lifecycle==='running')recoveryDispatchGrantReads++;
+    return seamerTransport.prepareRecoveryPreparationEligibility(...args);
+   },
    readRecoveryDispatchOrigin(cursor){assert.deepEqual(cursor,triggerOriginal.receive_cursor);return triggerOriginal;},
    submitAutomationCommand(...args){return seamerTransport.submitAutomationCommand(...args);},
    lookupAutomationCommand(...args){return seamerTransport.lookupAutomationCommand(...args);},
@@ -663,10 +673,13 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
        recoveryCommand=request;
        recoveryCommandSocket=socket;
        assert.equal(runs.get(null,recoverySubmission.run_id).lifecycle,'running');
+       if(commandCase==='recovery_dispatch')assert.equal(recoveryDispatchGrantReads,0);
        const row=db.prepare(`SELECT s.body_jcs FROM automation_recovery_dispatch_submission s JOIN automation_recovery_dispatch_submission_attempt a
         USING(execution_id,step_id) WHERE s.execution_id=? AND s.step_id=?`).pluck().get(request.action.execution_ref.object_id,request.action.step_id);
        assert.deepEqual(JSON.parse(row).request,request);
+       if(commandCase==='recovery_dispatch')expireActionTransportsThrough=sourceTransportReads;
        const published=await observeActionBinding(request.action);
+       if(expireActionTransportsThrough)assert.equal(sourceTransportReads,expireActionTransportsThrough+1);
        assert.equal(published.original.execution.origin_kind,'recovery');
        if(followUp){
         assert.equal(published.original.recovery.source_parameters,null);
@@ -799,6 +812,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
    },prepareEligibility(_binding,socket,request,{recovery}){
     if(recovery){
      recoveryGrantReads++;
+     if(settling&&delayCommands.has('after-wait')&&!returnFollowUpTerminal)settlementObservedBeforeTerminal=true;
      const applied=recoveryRemoteReceipt.applied_receipt;
      assert.deepEqual(request,{lookup:{controller_scope:target,origin_scope:scope,preparation_id:recoverySubmission.preparation_id,
       request_digest:digest(recoverySubmission)},grant_ref:applied.grant_ref,receipt_ref:ref('preparation_receipt',target,applied.receipt_id,digest(applied))});
@@ -1573,9 +1587,13 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
              assert.equal(recoveryCommandCalls,2);
             }
            }
+           if(settling&&delayRecovery)await poll(()=>settlementObservedBeforeTerminal);
+           if(settlementRollback)expireActionTransportsThrough=sourceTransportReads;
+           const grantReadsBeforeTerminal=recoveryGrantReads;
            if(settling)returnFollowUpTerminal=true;
            const result=settling?await poll(value=>value.completion||value.protection==='recovery_dispatch_unavailable'):read();
            if(settling){
+            if(delayRecovery)assert.equal(recoveryGrantReads,grantReadsBeforeTerminal+(settlementRollback?1:0));
             const done=runs.get(null,run.run_id);
             const slot=runs.getActivationSlot(null,draft.definition_id);
             assert.equal(slot.active_run_id,run.run_id);
@@ -1594,6 +1612,14 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
              assert.equal(lock,null);
              assert.ok(afterWait(result).submission.terminal);
              assert.equal(db.prepare('SELECT count(*) FROM automation_recovery_execution_commit').pluck().get(),0);
+             const evidence=runs.inspectRecoveryEvidence(null,run.run_id,operation.new_execution_id);
+             assert.deepEqual(evidence.execution_ref,result.dispatch.execution_ref);
+             assert.deepEqual(evidence.approval_ref,newRef);
+             assert.equal(evidence.arm_generation,start.arm_generation);
+             const last=evidence.steps.find(step=>step.step_id==='after-wait');
+             assert.deepEqual(last.command_ref,afterWait(result).submission.adjudication.command_ref);
+             assert.deepEqual(last.terminal.state_ref,afterWait(result).submission.terminal.state_ref);
+             assert.equal(last.terminal.outcome,'succeeded');
             }else{
              const {body,digest:commitDigest,notification}=result.completion;
              assert.equal(result.protection,null);
@@ -2268,8 +2294,11 @@ test('升级保留原拒绝回执，两个目标全部完成后才提交撤销',
  function store(canCompleteProtection){
   return runApprovalStore({db,scope,requestEpoch:f.identity.request_epoch,writer:work=>db.transaction(work).immediate(),
    authority:{identifyRunApprovalActorInTransaction:()=>actor,assertRunCapacityInTransaction(){}},authorize:()=>({actor,authentication_evidence:{fixture:true}}),
-   runOriginal:()=>run,getProposal(reference){const proposal=JSON.parse(db.prepare('SELECT body_jcs FROM automation_run_approval_proposal WHERE proposal_id=?').pluck().get(reference.object_id));
-    assert.equal(reference.digest,digest(proposal));return {saved:{proposal}};},requestIdentity:(_proof,key)=>digest(key),
+   runOriginal:()=>run,getProposal(reference){
+    const row=db.prepare('SELECT body_jcs,audit_jcs,audit_digest FROM automation_run_approval_proposal WHERE proposal_id=?').get(reference.object_id);
+    const proposal=JSON.parse(row.body_jcs),audit=JSON.parse(row.audit_jcs);
+    assert.equal(reference.digest,digest(proposal));assert.equal(row.audit_digest,digest(audit));
+    return {saved:{proposal},audit};},requestIdentity:(_proof,key)=>digest(key),
    currentPairingInTransaction:reference=>pairings.find(record=>record.binding_id===reference.id),canRevoke:true,canAdoptProtection:true,canCompleteProtection,
    sendApprovalProtection(binding,notice,options){
     assert.equal(options.completion,canCompleteProtection);assert.equal(db.inTransaction,false);requests.set(binding,notice);return replies.get(binding);

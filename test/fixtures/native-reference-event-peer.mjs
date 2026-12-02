@@ -14,7 +14,7 @@ export function writeNativePeerMessage(file,value){
  fs.renameSync(file+'.next',file);
 }
 
-export async function startNativeReferenceEventPeer({packageRoot,assets,scope,resume,canonical,digest,clock=null}){
+export async function startNativeReferenceEventPeer({packageRoot,assets,scope,resume,canonical,digest,clock=null,reopen=false}){
  assert.equal(process.platform,'win32');assert.ok(path.isAbsolute(assets));
  const logs=fileURLToPath(new URL('../../logs/',import.meta.url));fs.mkdirSync(logs,{recursive:true});
  const root=fs.mkdtempSync(path.join(logs,'seamer-event-reference-'));
@@ -69,7 +69,7 @@ await serveSupervisedPairing(JSON.parse(fs.readFileSync(${JSON.stringify(resumeF
   install('build-manifest.json',manifest);
   fs.writeFileSync(resumeFile,JSON.stringify({resume,request,response,endpoint:'127.0.0.1:'+udp.address().port}),{flag:'wx'});
   const executable=path.join(runtime,'native/leafseamer_process_host.exe'),node=path.join(runtime,'runtime/node.exe');
-  for(const operation of ['--initialize','--upgrade-time-provider']){
+  for(const operation of reopen?[]:['--initialize','--upgrade-time-provider']){
    const result=spawnSync(executable,[operation,resume.directory],{encoding:'utf8',windowsHide:true,timeout:10000});
    assert.equal(result.status,0,result.stdout+result.stderr);
   }
