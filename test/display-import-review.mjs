@@ -22,7 +22,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assertCurrentInTransaction(){return digest(material.snapshot);}}});
  const f=clockFixture(store.authenticationClock.scope,null,{sampleWindowPolicy:'authentication-clock-sample/2'});
  const clock=startAuthenticationClock(f.source,store.authenticationClock,f.provider,{schedule:false});
- let app,expectedView,restoredDraft,cancelled;
+ let app,expectedView,restoredDraft,cancelled,namedVersion;
  try{
   const session=id(),stamp=ns=>new Date(Number(ns/1000000n)).toISOString(),now=clock.current();
   const handle={issuer_service_id:issuer.service_id,token_binding_digest:digest(id()),snapshot:{...issuer,
@@ -174,9 +174,38 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   const omitted=versionInput(v4.ref,'1',[timed]);delete omitted.version.display_draft_ref;
   await post('publish',omitted,409);
   await post('publish',versionInput(v4.ref,'1',[{...timed,item_id:v4.body.rows[0].logical_item_id}]),422);
-  const mixed=await post('publish',versionInput(v4.ref,'1',[timed]));
+  const resolveTime=(local_start,time_zone,status=200)=>post('resolve-local-time',{definition_id:target.definition_id,local_start,time_zone},status);
+  const local_start='2027-11-07T01:30:00.000',time_zone='America/New_York';
+  const overlap=await resolveTime(local_start,time_zone);
+  assert.equal(overlap.state,'overlap');
+  assert.deepEqual(overlap.candidates.map(c=>[c.offset,c.nominal_utc]),[
+   ['-04:00','2027-11-07T05:30:00.000Z'],['-05:00','2027-11-07T06:30:00.000Z']]);
+  const gap='2027-03-14T02:30:00.000';
+  assert.deepEqual((await resolveTime(gap,time_zone)).candidates,[]);
+  await resolveTime('2100-01-01T00:00:00.000',time_zone,422);
+  await resolveTime(local_start,'__proto__',422);
+  const halfHour=await resolveTime('2027-04-04T01:45:00.000','Australia/Lord_Howe');
+  assert.deepEqual(halfHour.candidates.map(c=>c.offset),['+11:00','+10:30']);
+  assert.equal((await resolveTime('2011-12-30T12:00:00.000','Pacific/Apia')).state,'gap');
+  assert.equal((await resolveTime('1970-01-01T12:00:00.000','Africa/Monrovia')).candidates[0].offset,'-00:44:30');
+  const alias=await resolveTime(local_start,'US/Eastern');
+  assert.equal(alias.canonical_zone,time_zone);
+  assert.notEqual(alias.candidates[1].resolution_digest,overlap.candidates[1].resolution_digest);
+  const choice=overlap.candidates[1];
+  const named={...timed,item_id:'late-edition',time_zone,local_start,offset:choice.offset,resolution_digest:choice.resolution_digest};
+  for(const changed of [{local_start:gap},{offset:'-04:00'},{resolution_digest:digest('stale')},{time_zone:'US/Eastern'}])
+   await post('publish',versionInput(v4.ref,'1',[{...named,...changed}]),422);
+  const requestBoth=versionInput(v4.ref,'1',[timed,named]);
+  const mixed=await post('publish',requestBoth);
+  assert.deepEqual(await post('publish',requestBoth),mixed);
+  const result=mixed.body.items[1];
+  assert.deepEqual(mixed.body.calendar_profile_ref,overlap.calendar_profile_ref);
+  assert.equal(result.nominal_utc,choice.nominal_utc);assert.equal(result.resolution_digest,choice.resolution_digest);
+  assert.equal(result.step_windows[0].not_before,choice.nominal_utc);
+  assert.equal(result.step_windows[0].not_after,'2027-11-07T06:30:01.500Z');
+  namedVersion=mixed;
   assert.equal(mixed.ref.revision,'2');
-  assert.deepEqual(mixed.body.items.map(item=>item.item_id),['programme']);
+  assert.deepEqual(mixed.body.items.map(item=>item.item_id),['programme','late-edition']);
   assert.deepEqual((await getVersion(null)).rows,v4.body.rows);
   assert.deepEqual((await post('get',{schedule_id,version:null})).activation.body.schedule_version_ref,published.ref);
   const activeCatalog=await post('list-schedules',{state:'active'},200,selectedToken);
@@ -247,7 +276,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
  }finally{await app?.close();clock.stop();store.close();}
  const db=new Database(path.join(directory,'seamer.sqlite'),{readonly:true});
  try{
-  for(const [table,count] of Object.entries({schedule_version:2,schedule_activation:1,schedule_occurrence:1,schedule_execution_admission:0}))
+  for(const [table,count] of Object.entries({schedule_version:2,schedule_activation:1,schedule_occurrence:2,schedule_execution_admission:0}))
    assert.equal(db.prepare('SELECT count(*) FROM '+table).pluck().get(),count,table);
   assert.equal(db.prepare('SELECT count(*) FROM schedule_display_draft').pluck().get(),10);
  }finally{db.close();}
@@ -256,6 +285,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   return {scope,operation_id,definition_id,context_id,request_epoch:identity.request_epoch};
  }}});
  try{
+  assert.deepEqual(reopened.schedules.get(null,expectedView.schedule_id,'2').version,namedVersion);
   assert.deepEqual(reopened.schedules.getDisplayVersion(null,expectedView.schedule_id,'1'),expectedView);
   assert.deepEqual(reopened.schedules.getDisplayDraft(null,{schedule_id:expectedView.schedule_id,definition_id:expectedView.definition_id,version:null}),restoredDraft);
  }

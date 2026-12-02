@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {canonical,digest,same} from './runtime/auth-clock-value.mjs';
 import {freeze} from './automation-expression.mjs';
 import {readImport} from './schedule-import-original.mjs';
+import {localMilliseconds,namedCalendarRef,openNamedCalendar} from './schedule-calendar.mjs';
 import {scheduleDirectory} from './schedule-directory.mjs';
 import {scheduleClockStore} from './schedule-clock.mjs';
 import {displayDraftStore,readDisplayDraft} from './schedule-display-draft.mjs';
@@ -36,12 +37,6 @@ function original(text,checksum){
  need(canonical(value)===text&&digest(value)===checksum,'integrity');
  return value;
 }
-function date(value){
- need(typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}$(?![\s\S])/.test(value),'local_time');
- const ms=Date.parse(value+'Z');
- need(Number.isSafeInteger(ms)&&new Date(ms).toISOString()===value+'Z','local_time');
- return ms;
-}
 function resolveOffset(value){
  need(typeof value==='string'&&/^[+-](?:0[0-9]|1[0-4]):[0-5][0-9]$(?![\s\S])/.test(value)&&value!=='-00:00','offset');
  const minutes=Number(value.slice(1,3))*60+Number(value.slice(4));
@@ -62,6 +57,7 @@ function timestamp(ms){
 
 export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,publications}){
  const scope=freeze({authority_service_id:service.service_id,database_instance_id:service.database_instance_id});
+ const calendar=Number(service.schema_revision)>=56?openNamedCalendar():null;
  const supportsDisplayVersions=Number(service.schema_revision)>=51;
  const admissions=Number(service.schema_revision)>=38?db.prepare('SELECT body_jcs,body_digest FROM schedule_execution_admission WHERE occurrence_id=?').raw():null;
  const clock=Number(service.schema_revision)>=37?scheduleClockStore(db,scope,bootId,admissions&&((id)=>Boolean(admissions.get(id)))):null;
@@ -81,7 +77,7 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
   const [column,text,checksum]=row,body=original(text,checksum);
   need((body.format==='leafseamer.schedule-version/1'||supportsDisplayVersions&&body.format==='leafseamer.schedule-version/2')&&
    same(body.scope,scope)&&body.schedule_id===scheduleId&&body.version===String(BigInt(column))&&
-   body.plan_digest===planDigest(body)&&same(body.calendar_profile_ref,calendarRef),'integrity');
+   body.plan_digest===planDigest(body)&&same(body.calendar_profile_ref,calendar&&body.items.some(item=>Object.hasOwn(item,'time_zone'))?namedCalendarRef:calendarRef),'integrity');
   return {ref:ref(scheduleId,body.version,checksum),body};
  }
  function readActivation(scheduleId,revision=null){
@@ -109,9 +105,19 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
   return {occurrence_id,logical_key_digest};
  }
  function resolveItem(item,actions,scheduleId){
-  need(fields(item,'item_id,local_start,offset,one_shot_key,steps')&&id(item.item_id)&&id(item.one_shot_key)&&
+  const named=calendar&&Object.hasOwn(item??{},'time_zone');
+  const keys=named?'item_id,local_start,offset,one_shot_key,resolution_digest,steps,time_zone':'item_id,local_start,offset,one_shot_key,steps';
+  need(fields(item,keys)&&id(item.item_id)&&id(item.one_shot_key)&&
    Array.isArray(item.steps)&&item.steps.length===actions.size,'item');
-  const nominal=date(item.local_start)-resolveOffset(item.offset)*60000,seen=new Set();
+  let nominal,zoneFields;
+  if(named){
+   const resolved=calendar.resolve(item.local_start,item.time_zone);
+   const choice=resolved.candidates.find(candidate=>candidate.offset===item.offset);
+   need(choice&&choice.resolution_digest===item.resolution_digest,'calendar_selection');
+   nominal=Date.parse(choice.nominal_utc);
+   zoneFields={time_zone:item.time_zone,canonical_zone:resolved.canonical_zone,resolution_digest:choice.resolution_digest};
+  }else nominal=localMilliseconds(item.local_start)-resolveOffset(item.offset)*60000;
+  const seen=new Set();
   const windows=item.steps.map(step=>{
    need(fields(step,'latest_start_offset_ms,role,start_offset_ms,step_id')&&actions.has(step.step_id)&&!seen.has(step.step_id)&&
     ['prepare','on_air','follow_up'].includes(step.role),'step');
@@ -126,7 +132,7 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
    return {...body,step_window_digest:digest(body)};
   });
   return {...occurrence(scheduleId,item.item_id,item.one_shot_key),item_id:item.item_id,one_shot_key:item.one_shot_key,
-   local_start:item.local_start,offset:item.offset,nominal_utc:timestamp(nominal),step_windows:windows};
+   local_start:item.local_start,offset:item.offset,...zoneFields,nominal_utc:timestamp(nominal),step_windows:windows};
  }
  function request(authentication,scheduleId,input,operation,definitionId,write){
   need(id(scheduleId)&&id(definitionId)&&fields(input.context,'context_id,idempotency_key')&&id(input.context.context_id)&&id(input.context.idempotency_key),'request');
@@ -180,6 +186,13 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
   return freeze({admission,step_window:window,window_index});
  }
  return Object.freeze({
+  ...(calendar&&{resolveLocalTime(authentication,{definition_id,local_start,time_zone}){
+   need(id(definition_id),'request');
+   return writer(()=>{
+    authorize(authentication,'getSchedule',definition_id,null);
+    return calendar.resolve(local_start,time_zone);
+   });
+  }}),
   ...(Number(service.schema_revision)>=55&&{cancelImport(authentication,input){
    need(fields(input,'context,import_id,source_ref')&&id(input.import_id)&&fields(input.context,'context_id,idempotency_key')&&
     id(input.context.context_id)&&id(input.context.idempotency_key)&&fields(input.source_ref,'digest,id,revision,scope'),'request');
@@ -302,7 +315,7 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
     if(!bound)put(db.prepare('INSERT INTO schedule_identity VALUES(?,?)').run(scheduleId,input.definition_id));
     const items=input.items.map(item=>resolveItem(item,actions,scheduleId)),version=next(prior?.body.version);
     const body={format:draft?'leafseamer.schedule-version/2':'leafseamer.schedule-version/1',scope,schedule_id:scheduleId,version,definition_id:input.definition_id,
-     definition_version:input.definition_version,definition_artifact_ref:artifact,calendar_profile_ref:calendarRef,items,authorization:proof};
+     definition_version:input.definition_version,definition_artifact_ref:artifact,calendar_profile_ref:items.some(item=>Object.hasOwn(item,'time_zone'))?namedCalendarRef:calendarRef,items,authorization:proof};
     if(draft)Object.assign(body,{display_draft_ref:draft.ref,display_row_count:draft.body.rows.length,display_rows_digest:digest(draft.body.rows)});
     body.plan_digest=planDigest(body);
     const text=canonical(body),checksum=digest(body);

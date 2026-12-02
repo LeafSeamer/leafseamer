@@ -118,7 +118,7 @@ test('安装包从 PostgreSQL 采集展示排期，经 HTTPS 审阅和应用草�
   assert.deepEqual(runImport(failedId,1),failed);
   assert.deepEqual(getImport(importId),imported);
   assert.ok(!fs.readdirSync(directory).some(name=>name.endsWith('.conf')));
-  installed(['migrate-storage','--to-revision','55']);
+  installed(['migrate-storage','--to-revision','56']);
   assert.deepEqual(getImport(importId),imported);
   sql("INSERT INTO public.fixture_rows VALUES ('a','新版','14:00'),('c','新场',NULL)");
   update({revision:2});

@@ -632,3 +632,17 @@ Schema 38 支持原子受理记录。受理事务将场次、激活修订、排�
 每个原执行都须能查到仍占用的活动记录、普通完成提交或对应的恢复完成提交，三者只能有一项。Schema 45 起还会逐笔核对恢复执行的预留、启动和派发证据。Schema 47 起，已结算的恢复执行须能从原步骤和新步骤的证据重建结算结果，并与锁释放摘要一致。结算回滚后仍持有活动记录的快照可以验证通过。报告中的现有计数继续按原触发或定时执行统计。
 
 可信恢复程序可调用 `prepareProtectedRecoveryStorage({sourceFile, receipt, targetDirectory, nextScope, planDigest, dataGenerationId})`。目标须是独占的空目录。函数验证原快照并以计划指定的新库实例和请求 epoch 准备保护态 Seamer 库。它把当前定义内容与元数据恢复为待复审草稿，保存原定义、版本和摘要的来源引用。原发布、授权、配对、排期及执行历史继续由原快照保存。返回回执绑定新库长度、摘要、恢复计划和原快照。联装程序负责保管原快照、检查配置和绑定、同步目标目录并审批完整新代的激活。
+
+## 命名时区的单次排期
+
+显式迁移至 Schema 56 后，在本机排期接口 `POST /auth/local-schedules/v1` 使用 `resolve-local-time` 预览一次场次。请求带目标 `definition_id`、含毫秒且不带偏移的 `local_start` 和精确区名 `time_zone`。人员需要目标定义的 `schedule.read` 权限。
+
+```json
+{"operation":"resolve-local-time","request":{"definition_id":"<目标定义>","local_start":"2027-11-07T01:30:00.000","time_zone":"America/New_York"}}
+```
+
+响应带日历原件引用、规范区名以及按 UTC 先后排序的候选。上例返回 `-04:00` 和 `-05:00`，分别对应 05:30 UTC 和 06:30 UTC。状态为 `unique` 时有一个候选，`overlap` 时由人员选定一个，`gap` 时需要修改本地时间。
+
+发布时，在原定时项上提供相同的 `time_zone`、`local_start` 和所选候选的 `offset`、`resolution_digest`。错配返回 HTTP 422。服务保存所选偏移、批准的 UTC 和逐步窗口，重开和执行沿用已发布结果。固定偏移项仍只需原来的 `local_start` 和 `offset`，可以和命名时区项一起发布。
+
+安装包内置 IANA 2026f 的偏移区间及别名，支持 1970 至 2099 年的本地日期。运行时校验数据摘要。维护者可在具有 `zic`、`zdump` 的构建环境用 `python3 scripts/build-schedule-calendar.py /usr/share/zoneinfo/tzdata.zi src/schedule-zones-2026f.json` 从指定摘要的公共领域数据重建。此入口处理单次场次。
