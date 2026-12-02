@@ -27,6 +27,7 @@ const runApprovalRequests=new Map([
  ['create-approval-context',['ttl_ms','max_unique_requests']],
  ['approve',['run_id','approval']],
  ['inspect',['run_id']],
+ ['inspect-latest-trigger',['run_id']],
  ['create-revocation-context',['ttl_ms','max_unique_requests']],
  ['revoke',['approval_id','revocation']],
  ['lookup-revocation',['approval_id','context_id','idempotency_key']],
@@ -174,6 +175,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    case 'create-approval-context':return authorization.createApproveRunContext(handle,request);
    case 'approve':return runs.approve(handle,request.run_id,request.approval);
    case 'inspect':return runs.getCurrentApproval(handle,request.run_id);
+   case 'inspect-latest-trigger':return runs.inspectLatestTriggerDecision(handle,request.run_id);
    case 'create-revocation-context':return authorization.createRevokeRunApprovalContext(handle,request);
    case 'revoke':return runs.revokeApproval(handle,request.approval_id,request.revocation);
    case 'lookup-revocation':return runs.lookupApprovalRevocation(handle,request);
@@ -260,6 +262,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    }catch{replyLocal(400,{error:'INVALID_REQUEST'});return;}
    if(req.url===runApprovalPath&&(armOperations.has(body.operation)&&!localRunArm||
     revocationOperations.has(body.operation)&&!runs.revokeApproval||
+    body.operation==='inspect-latest-trigger'&&!runs.inspectLatestTriggerDecision||
     body.operation==='inspect-recovery-evidence'&&!runs.inspectRecoveryEvidence||
     body.operation==='observe-recovery-protection'&&!runs.observeRecoveryProtection||
     body.operation==='preflight-recovery'&&!runs.preflightRecovery||

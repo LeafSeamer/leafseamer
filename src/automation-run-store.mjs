@@ -2372,7 +2372,14 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    need(reader,'execution_action_binding');
    return reader(bindingId,socket,fixed);
   }}),
-  ...(triggerDecisions&&{triggerDecisions:Object.freeze({read:triggerDecisions.read,prepare:prepareTriggerPrograms,record(match,observation,liveEvidence,origin,prepared){
+  ...(triggerDecisions&&{inspectLatestTriggerDecision(authentication,runId){
+   return readWithDependencies(authentication,runId,run=>{
+    const decision=triggerDecisions.latestDecision(run.run_id,readReceiveCursor(db,scope));
+    if(!decision)return null;
+    const {run_id,decision_id,receive_cursor,disposition,reason,execution_id}=decision;
+    return {run_id,decision_id,receive_cursor,disposition,reason,execution_id,decision_digest:digest(decision)};
+   });
+  },triggerDecisions:Object.freeze({read:triggerDecisions.read,prepare:prepareTriggerPrograms,record(match,observation,liveEvidence,origin,prepared){
    const admitted=triggerDecisions.record(match,observation,target=>currentRun(proposalRun(target.run_id)),liveEvidence,triggerEvaluator(prepared,origin,liveEvidence));
    if(!withExecutionAnchors||!admitted.length)return null;
    let consumed=false;

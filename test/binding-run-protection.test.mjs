@@ -590,6 +590,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
    authority:assembly.authority,publications:assembly.publications});
   if(scheduleCase)assembly.schedules=schedulesFor(db,boot);
   const runs=automationRunStore(assembly);
+  if(runs.inspectLatestTriggerDecision)assert.equal(runs.inspectLatestTriggerDecision(null,run.run_id),null);
   t.after(()=>runs.stopExecutionTimers?.());
   let preCommitTick=null,postCommitTick=null;
   const verified=hasTarget?eventStream(db,assembly.service,boot,registration,runs.triggerDecisions,true,withAnchors?(clock,inTransaction)=>{
@@ -1037,6 +1038,9 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
      triggerOriginal=accepted;
      if(omitReady)db.exec('DROP TRIGGER test_omit_ready');
      assert.equal(decision.disposition,'accepted');assert.equal(decision.evaluation.selected_branch,stateMachine?'start':'rule');
+     const {run_id,decision_id,receive_cursor,disposition,reason,execution_id}=decision;
+     assert.deepEqual(runs.inspectLatestTriggerDecision(null,run_id),
+      {run_id,decision_id,receive_cursor,disposition,reason,execution_id,decision_digest:digest(decision)});
      originalExecution=runs.getExecution(null,decision.execution_id);
      if(deferProjection){
       pendingSource={baseline_ref:source.source.baseline_ref,source_key:accepted.origin.source_key,

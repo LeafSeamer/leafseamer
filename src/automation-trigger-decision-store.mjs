@@ -101,14 +101,19 @@ export function automationTriggerDecisionStore(db,executions=null){
     same(item.receive_cursor,cursor)&&same(item.artifact_ref,match.targets[index].artifact_ref)),'trigger_decision_integrity');
   return {set,digest:result[2],decisions};
  }
- function latest(runId,cursor){
+ function latestDecision(runId,cursor){
   need(db.inTransaction,'trigger_decision_transaction');
   const row=head.get(runId,cursor.ingest_epoch,cursor.receive_sequence);
   if(!row)return null;
   const decision=readDecision(row);
-  need(epochMatches(cursor,decision.receive_cursor_after),'trigger_decision_progress');
+  need(epochMatches(cursor,decision.receive_cursor)&&epochMatches(cursor,decision.receive_cursor_after),'trigger_decision_progress');
+  return decision;
+ }
+ function latest(runId,cursor){
+  const decision=latestDecision(runId,cursor);
+  if(!decision)return null;
   return {receive_cursor:decision.receive_cursor_after,revision:decision.ingest_revision_after,pause_latches:decision.pause_latches??[],
    trigger_pause_revision:decision.trigger_pause_revision??null};
  }
- return Object.freeze({record,read,latest});
+ return Object.freeze({record,read,latest,latestDecision});
 }

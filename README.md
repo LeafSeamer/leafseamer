@@ -387,6 +387,7 @@ Seamer 的独立双向 TLS 监听提供 `GET /internal/automation/approval-propo
 | `revoke` | `{approval_id, revocation}`。`revocation` 包含 `approval_ref`、`expected_status_revision`、`reason` 和 `context`。`context` 包含 `context_id` 和 `idempotency_key` |
 | `lookup-revocation` | `{approval_id, context_id, idempotency_key}`，查回原请求的摘要和首次受理回执 |
 | `inspect-operation` | `{operation_id}`，返回当前操作和逐目标保护进度 |
+| `inspect-latest-trigger` | `{run_id}`，需有该定义的 `run.read` 权限。返回当前摄取代该运行最近一次已保存的触发裁决，包括接收游标、处置、原因、关联执行标识和裁决摘要。该代尚无裁决时返回 `null`。 |
 | `inspect-recovery-evidence` | `{run_id, execution_id}`，返回当前暂停运行中该活动执行的保护回执与命令资源证据 |
 | `observe-recovery-protection` | `{run_id, execution_id}`，对同一执行实时复核原撤销通知的全部 Controller 目标，并附各目标的当前结果 |
 | `preflight-recovery` | `{run_id, execution_id}`，人员对当前暂停的活动执行同时查验全部撤销目标和逐命令资源，并获取本次只读证据 |
