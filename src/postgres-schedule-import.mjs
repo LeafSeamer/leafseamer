@@ -5,7 +5,6 @@ import path from 'node:path';
 import {capturePostgresSchedule,ScheduleCaptureError} from './postgres-schedule-capture.mjs';
 import {captureSheetsSchedule,validSheetSource} from './sheets-schedule-capture.mjs';
 import {canonical} from './runtime/auth-clock-value.mjs';
-import {withScheduleImportStorage} from './storage.mjs';
 import {readLocalFile} from './trusted-pairing-profile.mjs';
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -13,7 +12,7 @@ const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0
 const now = () => new Date().toISOString();
 const reject = code => {throw new ScheduleCaptureError(code);};
 
-function profile(file,service,provider) {
+export function readScheduleSource(file,service,provider) {
   let value;
   try { value = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(readLocalFile(file,16384))); }
   catch { reject('schedule_import_profile'); }
@@ -41,7 +40,7 @@ function describeSource(config,scope,connection_ref) {
 }
 
 // 此目录为受保护的 Seamer 数据目录。所有者锁确保此时没有活着的维护采集。
-function recover(db,directory) {
+export function recoverScheduleImports(db,directory) {
   const abandoned = db.prepare(`SELECT import_id FROM schedule_import_request q
     WHERE NOT EXISTS(SELECT 1 FROM schedule_import_result r WHERE r.import_id=q.import_id)`).pluck().all();
   for (const id of abandoned) {
@@ -53,13 +52,20 @@ function recover(db,directory) {
 
 export async function scheduleImport(directory,id,profileFile=null,provider='postgres') {
   if (!uuid(id)) reject('arguments');
+  const {withScheduleImportStorage}=await import('./storage.mjs');
   return withScheduleImportStorage(directory,async (db,service) => {
     if(provider==='sheets'&&Number(service.schema_revision)<52)reject('schedule_import_migration_required');
-    recover(db,directory);
-    const scope = {authority_service_id:service.service_id,database_instance_id:service.database_instance_id};
-    const prior = readImport(db,scope,id);
-    if (profileFile === null) return prior ?? reject('schedule_import_missing');
-    const source = profile(profileFile,service,provider);
+    recoverScheduleImports(db,directory);
+    if(profileFile===null)return readImport(db,{authority_service_id:service.service_id,database_instance_id:service.database_instance_id},id)??reject('schedule_import_missing');
+    return captureScheduleImport(db,service,directory,id,readScheduleSource(profileFile,service,provider));
+  });
+}
+
+export async function captureScheduleImport(db,service,directory,id,source,options) {
+    if(!uuid(id)||source.seamer_id!==service.service_id||source.database_instance_id!==service.database_instance_id)reject('schedule_import_profile');
+    const provider=source.format==='leafseamer.sheets-display-source/1'?'sheets':'postgres';
+    const scope={authority_service_id:service.service_id,database_instance_id:service.database_instance_id};
+    const prior=readImport(db,scope,id,options);
     const profileDigest = sha(canonical(source));
     const saved = db.prepare('SELECT * FROM schedule_import_source WHERE source_id=? AND revision=?').get(source.source_id,source.revision);
     if (saved && saved.profile_digest !== profileDigest) reject('schedule_import_source_conflict');
@@ -109,7 +115,6 @@ export async function scheduleImport(directory,id,profileFile=null,provider='pos
     }
     db.prepare('INSERT INTO schedule_import_result VALUES(?,?,?,?,?)')
       .run(id,now(),failure,captureText,captureText === null ? null : sha(captureText));
-    return readImport(db,scope,id);
-  });
+    return readImport(db,scope,id,options);
 }
 export const postgresScheduleImport=(directory,id,profileFile=null)=>scheduleImport(directory,id,profileFile,'postgres');

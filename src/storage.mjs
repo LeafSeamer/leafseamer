@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
+import {startScheduleImportPolling} from './schedule-import-polling.mjs';
+import {recoverScheduleImports,captureScheduleImport} from './postgres-schedule-import.mjs';
 import {verifyBackupExecutions} from './backup-execution-verification.mjs';
 import {authenticationClockStore} from './runtime/auth-clock-store.mjs';
 import {canonical} from './runtime/auth-clock-value.mjs';
@@ -409,11 +411,15 @@ export function openStorage(directory,{draftAuthority=null,publicationSource=nul
   };
   const publications=automationPublicationStore({db,service:value,isOpen:()=>!closed,authority,source:publicationSource,approvedBindings});
   const schedules=Number(value.schema_revision)>=36?scheduleStore({db,service:value,bootId,isOpen:()=>!closed,authority,publications}):null;
+  if(Number(value.schema_revision)>=52)recoverScheduleImports(db,directory);
   function saveCoreRuntime({intent,descriptor,receipt},policy,code){
    need(db.prepare('INSERT INTO core_runtime_binding VALUES(?,?,?,?,?,?,?,?)').run(bootId,receipt.receipt_id,receipt.bootstrap_id,receipt.member_boot_id,
     ...[intent,descriptor,receipt,policy].map(canonical)).changes===1,code);
   }
   const storage=Object.freeze({identity:value,serviceBootId:bootId,authenticationClock:authenticationClockStore(db,{service_id:value.service_id,service_boot_id:bootId}),
+   startSchedulePolling(file,report){
+    return startScheduleImportPolling(file,value,(id,source)=>captureScheduleImport(db,value,directory,id,source,{includeCapture:false}),report);
+   },
    adoptFirstPairing(input,bindingId,assertCurrent){
     need(!closed&&!db.inTransaction&&Number(value.schema_revision)>=19,'first_pairing_import_migration_required');
     return db.transaction(()=>{

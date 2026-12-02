@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import {execFile} from 'node:child_process';
+import {execFile,spawn} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import {createInterface} from 'node:readline';
 import test from 'node:test';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {promisify} from 'node:util';
@@ -16,7 +17,7 @@ test('安装命令将 Sheets 单次响应持久化并经人员审阅发布展示
  t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:3}));
  const profile=path.join(dir,'source.json'),tokenFile=path.join(dir,'token'),transport=path.join(dir,'transport.mjs');
  const cli=fileURLToPath(new URL('../dist/cli.mjs',import.meta.url)),db=path.join(dir,'db');
- let token=randomUUID(),requests=0,status=200,payload;
+ let token=randomUUID(),requests=0,status=200,payload,holdRequest=null;
  const server=http.createServer((req,res)=>{
   requests++;
   const url=new URL(req.url,'http://localhost');
@@ -24,6 +25,7 @@ test('安装命令将 Sheets 单次响应持久化并经人员审阅发布展示
   assert.equal(url.pathname,'/v4/spreadsheets/schedule_example/values:batchGet');
   assert.deepEqual(Object.fromEntries(url.searchParams),{ranges:"'節目''表'!A1:C100",majorDimension:'ROWS',
    valueRenderOption:'UNFORMATTED_VALUE',dateTimeRenderOption:'SERIAL_NUMBER'});
+  if(holdRequest){holdRequest();return;}
   res.writeHead(status,status===302?{location:'/unexpected'}:{'Content-Type':'application/json'});res.end(payload);
  });
  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
@@ -73,6 +75,36 @@ test('安装命令将 Sheets 单次响应持久化并经人员审阅发布展示
   psql:path.join(dir,'psql'),service_file:path.join(dir,'pg.conf'),service:'schedule'}));
  assert.equal((await load(randomUUID(),1,'import-postgres-schedule')).error,'schedule_import_source_conflict');
  fs.writeFileSync(profile,JSON.stringify({...source,source_id:randomUUID()}));setRows([['其他来源','a']]);
- const foreign=await load();
- await reviewImportedRows(db,identity,{first,empty,changed,foreign});
+ const pollFile=path.join(dir,'poll.json');
+ fs.writeFileSync(pollFile,JSON.stringify({format:'leafseamer.schedule-polling/1',seamer_id:identity.service_id,
+  database_instance_id:identity.database_instance_id,interval_seconds:60,sources:[{provider:'sheets',profile_file:profile}]}));
+ const launch=()=>spawn(process.execPath,['--import',pathToFileURL(transport).href,cli,'start','--data-dir',db,'--schedule-poll-profile',pollFile],
+  {stdio:['ignore','pipe','pipe'],windowsHide:true,timeout:85000});
+ const child=launch();
+ let diagnostic='';
+ child.stderr.on('data',part=>{diagnostic+=part;});
+ const done=once(child,'close'),lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
+ async function nextEvent(){
+  const line=await lines.next();assert.ok(!line.done,diagnostic||'service exited');return JSON.parse(line.value);
+ }
+ let ok,failed;
+ try{
+  const listening=await nextEvent();assert.equal(listening.event,'listening');
+  ok=await nextEvent();assert.equal(ok.event,'schedule_source_poll');assert.equal(ok.state,'validated');
+  assert.equal((await fetch('http://127.0.0.1:'+listening.port+'/health/live')).status,200);
+  assert.equal((await run(['identity-status'],1)).error,'database_in_use');
+  status=503;
+  failed=await nextEvent();assert.equal(failed.state,'failed');assert.equal(failed.reason,'schedule_capture_unavailable');
+  assert.equal(failed.source_id,ok.source_id);assert.notEqual(failed.import_id,ok.import_id);
+  assert.equal(failed.snapshot_ref,null);
+ }finally{child.kill();await done;}
+ const foreign=await run(['get-schedule-import','--import-id',ok.import_id]);
+ assert.deepEqual(foreign.snapshot_ref,ok.snapshot_ref);
+ const interrupted=new Promise(resolve=>{holdRequest=resolve;});
+ const restarted=launch(),exited=once(restarted,'close');
+ try{
+  await Promise.race([interrupted,exited.then(()=>{throw new Error('采集开始前进程已退出');})]);
+ }finally{restarted.kill('SIGKILL');await exited;}
+ // 此处直接打开服务存储，验证普通服务启动恢复中断请求。
+ await reviewImportedRows(db,identity,{first,empty,changed,foreign,interrupted:true});
 });

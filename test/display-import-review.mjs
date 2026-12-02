@@ -13,7 +13,7 @@ import {fixture as clockFixture} from './auth-clock-fixture.mjs';
 import {seedLocalPermission} from './local-authorization-fixture.mjs';
 import {publicationMaterial} from './automation-publication-fixture.mjs';
 
-export async function reviewImportedRows(directory,identity,{first,changed,empty,foreign}){
+export async function reviewImportedRows(directory,identity,{first,changed,empty,foreign,interrupted=false}){
  const issuer={service_id:id(),issuer_id:id(),issuer_epoch:id()},principal=id();
  const permissions=['request.create','definition.edit','definition.publish','schedule.read','schedule.edit','schedule.import','schedule.publish','schedule.activate'];
  seedLocalPermission(directory,identity,issuer,principal,permissions);
@@ -67,6 +67,17 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
    return issued.context_id;
   }
   const pc=await newContext('previewDisplayImport'),ac=await newContext('applyDisplayImport');
+  const query={source_id:foreign.source_ref.id};
+  await post('get-import-source-status',query,403,restricted);
+  const status=await post('get-import-source-status',query);
+  assert.deepEqual(status.last_validated_snapshot_ref,foreign.snapshot_ref);
+  if(interrupted){
+   assert.notEqual(status.latest.import_id,foreign.import_id);
+   assert.equal(status.latest.reason,'schedule_import_interrupted');
+   assert.equal(status.latest.snapshot_ref,null);
+  }else assert.equal(status.latest.import_id,foreign.import_id);
+  assert.equal(status.latest.state,interrupted?'failed':'validated');
+  assert.equal(Object.hasOwn(status.latest,'capture'),false);
   const previewInput=(ref,rev,c=pc)=>({...target,snapshot_ref:ref,expected_revision:rev,context:{context_id:c,idempotency_key:id()}});
   const preview=(capture,rev)=>post('preview-display-import',previewInput(capture.snapshot_ref,rev));
   const applyInput=(diff,rev,selected,confirm_removals=false)=>({...target,diff_ref:diff.ref,expected_revision:rev,selected,

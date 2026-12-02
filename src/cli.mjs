@@ -106,6 +106,7 @@ async function serve(options,contained,referenceSamplingAuthority,onStartupFailu
    }});
   }
   app=await startSeamer({dataDir:options['--data-dir'],host:options['--host']??'127.0.0.1',port:Number(port),
+   schedulePollProfile:options['--schedule-poll-profile']??null,onSchedulePoll:publish,
    supervisedReference,linuxBootstrap,linuxClockEvidenceProfile,referenceSamplingAuthority,onStartupFailure,protectedIngress,...(profile&&{pairing:profile.pairing,publicApi:profile.publicApi,
     armAdmissionApproval:profile.armAdmissionApproval,
     ...(!containedLinux&&{authenticationProvider:input=>openPairingClock(profile,input,publish,signal)}),
@@ -155,6 +156,7 @@ try{
  const importing=['import-postgres-schedule','import-sheets-schedule'].includes(command),readingImport=command==='get-schedule-import';
  if(!importing&&!readingImport&&!['capture-postgres-schedule','init-storage','migrate-storage','identity-status','import-first-pairing','start','contained-core-auth','contained-core-linux','contained-compose-linux','start-protected-ingress'].includes(command)||args.length%2)throw new Error('arguments');
  const allowed=capture?['--psql','--service-file','--service']:['--data-dir',...(composeCore?['--bootstrap-policy','--ingress-profile','--clock-evidence-profile','--pairing-profile','--first-pairing-inbox','--reference-provider','--reference-capture']:containedLinux?['--host','--port','--bootstrap-policy','--clock-evidence-profile','--pairing-profile']:command==='start'||contained?['--host','--port','--pairing-profile',...(contained?supervisorOptions:[])]:ingress?['--ingress-profile']:command==='migrate-storage'?['--to-revision']:command==='import-first-pairing'?importOptions:[])];
+ if(command==='start')allowed.push('--schedule-poll-profile');
  if(importing||readingImport)allowed.push('--import-id');
  if(importing)allowed.push('--source-profile');
  for(let i=0;i<args.length;i+=2){if(!allowed.includes(args[i])||Object.hasOwn(options,args[i]))throw new Error('arguments');options[args[i]]=args[i+1];}

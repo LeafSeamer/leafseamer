@@ -527,6 +527,28 @@ leafseamer get-schedule-import --data-dir /var/lib/leafseamer --import-id "$IMPO
 
 在维护窗口运行命令，`IMPORT_ID` 使用 UUID v4。一次请求只采集所选工作表的 `A1:C<last_row>`，配置范围就是本来源的完整数据集，末行可取 2 至 10001。调整范围或时区需增加来源修订号。采集固定使用未格式化值，保留声明的时区及源时间文字。结果的 `single_response` 表示这些值来自同一次读取，原响应字节以 Base64 和 SHA-256 保存；令牌通过文件单独轮换。相同导入号返回原结果，失败或中断后开始新采集需新导入号。成功后使用 `snapshot_ref` 进入下述差异审阅与发布流程。（[Google Sheets 读取接口](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets.values/batchGet)）
 
+### 在服务在线时定时采集展示排期
+
+在 Schema 52 的 Seamer 主机准备轮询配置。每个 `profile_file` 使用前文的 PostgreSQL 或 Sheets 来源配置绝对路径，`provider` 分别为 `postgres` 和 `sheets`。服务在启动时核对身份并读取配置，调整来源配置后需重启服务。Sheets 访问令牌仍可在运行时轮换。
+
+```json
+{
+  "format": "leafseamer.schedule-polling/1",
+  "seamer_id": "<service_id>",
+  "database_instance_id": "<database_instance_id>",
+  "interval_seconds": 60,
+  "sources": [{"provider": "sheets", "profile_file": "/etc/leafseamer/sheets-source.json"}]
+}
+```
+
+```sh
+leafseamer start --data-dir /var/lib/leafseamer --schedule-poll-profile /etc/leafseamer/poll.json
+```
+
+启动后立即按顺序采集所列来源。每轮结束后等待 `interval_seconds` 再开始下一轮（60 至 86400 秒，最多 16 个不同来源）。每次生成独立导入号，服务输出 `schedule_source_poll`，其中包含来源、状态、失败原因或新快照引用。单个来源失败后继续采集其余来源。正常关闭会等待正在采集的来源结束；进程中断时，下一次服务启动会给未完成的请求登记中断状态。轮询只生成导入记录，应用草稿、发布和激活仍由人员分别发起。
+
+配对服务启用本机排期接口后，可调用 `POST /auth/local-schedules/v1`，发送 `{"operation":"get-import-source-status","request":{"source_id":"<来源 UUID>"}}`。该查询要求全定义范围的 `schedule.import` 权限。返回的 `latest` 描述最近一次已登记请求，`last_validated_snapshot_ref` 指向最近一次成功快照，可用于差异预览。来源尚无已登记请求时返回 404。配置读取等发生在请求登记前的故障可从进程事件查到。
+
 ### 审阅导入差异并应用到展示草稿
 
 显式迁移到 Schema 50，启用 `public_api.local_schedules` 并启动服务后，人员可在回环 TLS 接口 `POST /auth/local-schedules/v1` 审阅已经入库的快照。请求采用与本机排期相同的 Bearer 令牌和规范 JSON。选定目标 `schedule_id` 及已有定义的 `definition_id`，后续操作始终携带这两个字段。首次应用后，排期与该定义绑定。

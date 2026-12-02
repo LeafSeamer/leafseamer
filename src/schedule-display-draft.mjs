@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {canonical,digest,same} from './runtime/auth-clock-value.mjs';
-import {readImport} from './schedule-import-original.mjs';
+import {readImport,readSourceStatus} from './schedule-import-original.mjs';
 
 const need=(ok,code)=>{if(!ok)throw Object.assign(new Error('schedule_'+code),{code:'schedule_'+code});};
 const id=v=>typeof v==='string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$(?![\s\S])/.test(v);
@@ -84,6 +84,15 @@ export function displayDraftStore({db,scope,writer,authorize,authority}){
   });
  }
  return {
+  getImportSourceStatus(handle,sourceId){
+   need(id(sourceId),'request');
+   return writer(()=>{
+    const proof=authorize(handle,'readUnboundScheduleImport',null,null);
+    const result=readSourceStatus(db,scope,sourceId);need(result,'missing');
+    need(same(proof,authorize(handle,'readUnboundScheduleImport',null,null)),'authorization_changed');
+    return result;
+   });
+  },
   previewDisplayImport(handle,input){
    const {schedule_id,definition_id,snapshot_ref,expected_revision}=input;
    need(id(snapshot_ref?.id)&&(expected_revision===null||revision(expected_revision)),'request');

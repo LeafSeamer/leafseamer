@@ -7,6 +7,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
 import {once} from 'node:events';
+import {createInterface} from 'node:readline';
 import {setTimeout as delay} from 'node:timers/promises';
 
 const bin = process.env.LEAFSEAMER_TEST_POSTGRES_BIN;
@@ -117,13 +118,29 @@ test('安装包从 PostgreSQL 采集展示排期，经 HTTPS 审阅和应用草�
   assert.deepEqual(runImport(failedId,1),failed);
   assert.deepEqual(getImport(importId),imported);
   assert.ok(!fs.readdirSync(directory).some(name=>name.endsWith('.conf')));
-  installed(['migrate-storage','--to-revision','51']);
+  installed(['migrate-storage','--to-revision','52']);
   assert.deepEqual(getImport(importId),imported);
   sql("INSERT INTO public.fixture_rows VALUES ('a','新版','14:00'),('c','新场',NULL)");
   update({revision:2});
   const changedCapture=runImport(randomUUID());
   update({source_id:randomUUID()});
-  const foreignCapture=runImport(randomUUID());
+  const pollFile=path.join(root,'poll.json'),unavailable=path.join(root,'unavailable.json');
+  fs.writeFileSync(unavailable,JSON.stringify({...source,source_id:randomUUID(),service_file:path.join(root,'missing.conf')}));
+  fs.writeFileSync(pollFile,JSON.stringify({format:'leafseamer.schedule-polling/1',seamer_id:identity.service_id,
+    database_instance_id:identity.database_instance_id,interval_seconds:60,
+    sources:[{provider:'postgres',profile_file:unavailable},{provider:'postgres',profile_file:profileFile}]}));
+  const polling=spawn(process.execPath,[cli,'start','--data-dir',directory,'--schedule-poll-profile',pollFile],
+    {stdio:['ignore','pipe','pipe'],timeout:20000});
+  const stopped=once(polling,'close'),lines=createInterface({input:polling.stdout})[Symbol.asyncIterator]();
+  let importedByService;
+  try{
+    assert.equal(JSON.parse((await lines.next()).value).event,'listening');
+    assert.equal(JSON.parse((await lines.next()).value).reason,'schedule_import_service_file');
+    importedByService=JSON.parse((await lines.next()).value);
+    assert.equal(importedByService.state,'validated');
+  }finally{polling.kill();await stopped;}
+  const foreignCapture=getImport(importedByService.import_id);
+  assert.deepEqual(foreignCapture.snapshot_ref,importedByService.snapshot_ref);
   await (await import('./display-import-review.mjs')).reviewImportedRows(directory,identity,{
     first:imported,empty,changed:changedCapture,foreign:foreignCapture});
   sql("TRUNCATE public.fixture_rows; INSERT INTO public.fixture_rows VALUES (NULL,'无主键',NULL)");

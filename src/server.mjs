@@ -24,7 +24,7 @@ import {contractSelection} from './sdk/index.mjs';
 
 export async function startSeamer({dataDir,host='127.0.0.1',port=0,authenticationProvider=null,referenceTimeProvider=null,
  supervisedReference=null,linuxBootstrap=null,linuxClockEvidenceProfile=null,referenceSamplingAuthority=null,onStartupFailure=null,pairing=null,publicApi=null,publicationSource=null,publicationPolicy=null,publicationPolicyFactory=null,
- armAdmissionPolicy=null,armAdmissionApproval=null,executionNotificationSink=null,protectedIngress=null}={}){
+ armAdmissionPolicy=null,armAdmissionApproval=null,executionNotificationSink=null,protectedIngress=null,schedulePollProfile=null,onSchedulePoll=()=>{}}={}){
  if(!['127.0.0.1','::1'].includes(host)||!Number.isInteger(port)||port<0||port>65535)throw new Error('listen_options');
  if(authenticationProvider!==null&&typeof authenticationProvider!=='function')throw new Error('authentication_provider');
  if(referenceTimeProvider!==null&&(typeof referenceTimeProvider!=='function'||pairing===null))throw new Error('receiver_reference_provider');
@@ -167,7 +167,7 @@ export async function startSeamer({dataDir,host='127.0.0.1',port=0,authenticatio
  catch(error){server.close();await closeFailedStartup(error);throw error;}
  const closeHttp=()=>new Promise((resolve,reject)=>{server.close(error=>error?reject(error):resolve());server.closeAllConnections();});
  let peerTransport=null,peerApi=null,identityReceiver=null,authorization=null,publicTransport=null,management=null,bindingReceiver=null,bindingApprovals=null,eventReceiver=null,subscriptions=null,snapshotReceiver=null,snapshotIngest=null,reconcile=null,snapshotConfirmation=null,runEndorsementReader=null,runProtectionDelivery=null;
- let ingressTransport=null;
+ let ingressTransport=null,importPolling=null;
  let sourceSubscriptions=null;
  let armPreparationDelivery=null;
  let bindingRevocationScanFailures=0;
@@ -253,6 +253,10 @@ export async function startSeamer({dataDir,host='127.0.0.1',port=0,authenticatio
     bindingApprovals,drafts:storage.drafts,publications:storage.publications,runs:storage.runs}:{protectedIngress:true})});
  }
  if(executionNotifications)executionNotificationDelivery=startExecutionNotificationDelivery(executionNotifications,notificationSink.deliver);
+ if(schedulePollProfile!==null){
+  if(typeof onSchedulePoll!=='function')throw new Error('arguments');
+  importPolling=storage.startSchedulePolling(schedulePollProfile,onSchedulePoll);
+ }
  }catch(error){sourceSubscriptions?.close();identityReceiver?.close();bindingReceiver?.close();eventReceiver?.close();snapshotReceiver?.close();await Promise.allSettled([closeHttp(),armPreparationDelivery?.close(),runProtectionDelivery?.close(),executionNotificationDelivery?.close(),peerTransport?.close(),publicTransport?.close(),ingressTransport?.close()]);await closeFailedStartup(error);throw error;}
  sampling?.start();
  const scheduleMonitor=sampling?.scheduleClock&&storage.schedules?.reconcileClock?
@@ -296,7 +300,7 @@ export async function startSeamer({dataDir,host='127.0.0.1',port=0,authenticatio
    }:null,runApprovalProtectionStatus:()=>runProtectionDelivery?{...runProtectionDelivery.status(),binding_revocation_scan_failed:bindingRevocationScanFailures}:null,
    useIdentityManagement(){management=authorization.pairingManagement;}}):null,
   close(){return stopping??=(async()=>{const scheduleStopped=scheduleMonitor?.close();sourceSubscriptions?.close();identityReceiver?.close();bindingReceiver?.close();eventReceiver?.close();snapshotReceiver?.close();
-   const results=await Promise.allSettled([scheduleStopped,closeHttp(),armPreparationDelivery?.close(),runProtectionDelivery?.close(),executionNotificationDelivery?.close(),peerTransport?.close(),publicTransport?.close(),ingressTransport?.close(),supervisedReference?.close(),installedCapture&&sampling?.close()]);
+   const results=await Promise.allSettled([importPolling?.close(),scheduleStopped,closeHttp(),armPreparationDelivery?.close(),runProtectionDelivery?.close(),executionNotificationDelivery?.close(),peerTransport?.close(),publicTransport?.close(),ingressTransport?.close(),supervisedReference?.close(),installedCapture&&sampling?.close()]);
    try{linuxCollector?.close();linuxBootstrap?.close();authentication.stop();}finally{storage.close();}
    const failure=results.find(result=>result.status==='rejected');if(failure)throw failure.reason;})();}
  });
