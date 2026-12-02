@@ -20,6 +20,8 @@ const scheduleRequests=new Map([
  ['activate',['schedule_id','activation']],
  ['preview-display-import',['schedule_id','definition_id','snapshot_ref','expected_revision','context']],
  ['apply-display-import',['schedule_id','definition_id','diff_ref','expected_revision','selected','confirm_removals','context']],
+ ['preview-display-rollback',['schedule_id','definition_id','applied_draft_ref','expected_revision','context']],
+ ['apply-display-rollback',['schedule_id','definition_id','diff_ref','expected_revision','selected','confirm_removals','context']],
  ['get-display-diff',['schedule_id','definition_id','diff_ref']],
  ['get-display-draft',['schedule_id','definition_id','version']],
  ['get-display-version',['schedule_id','version']],
@@ -226,6 +228,8 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    case 'activate':return localSchedules.activate(handle,request.schedule_id,request.activation,scheduleClock);
    case 'preview-display-import':return localSchedules.previewDisplayImport(handle,request);
    case 'apply-display-import':return localSchedules.applyDisplayImport(handle,request);
+   case 'preview-display-rollback':return localSchedules.previewDisplayRollback(handle,request);
+   case 'apply-display-rollback':return localSchedules.applyDisplayRollback(handle,request);
    case 'get-display-diff':return localSchedules.getDisplayDiff(handle,request);
    case 'get-display-draft':return localSchedules.getDisplayDraft(handle,request);
    case 'get-display-version':return localSchedules.getDisplayVersion(handle,request.schedule_id,request.version);
@@ -266,9 +270,10 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
      else if(body.operation==='reconnect')fields(body.request,['consumer_id','subscription_id','apply_id','expected_connection_generation']);
      else fail('local_authorization_request');
     }else if(req.url===schedulePath){
-     if(length>localRequestLimit&&body.operation!=='apply-display-import'){empty(res,413);return;}
+     if(length>localRequestLimit&&!['apply-display-import','apply-display-rollback'].includes(body.operation)){empty(res,413);return;}
      const names=scheduleRequests.get(body.operation);if(!names)fail('local_authorization_request');
      if(body.operation.includes('display-')&&!localSchedules.previewDisplayImport){empty(res,404);return;}
+     if(body.operation.endsWith('-display-rollback')&&!localSchedules.previewDisplayRollback){empty(res,404);return;}
      if(body.operation==='get-display-version'&&!localSchedules.getDisplayVersion){empty(res,404);return;}
      if(body.operation==='get-import-source-status'&&!localSchedules.getImportSourceStatus){empty(res,404);return;}
      fields(body.request,names);

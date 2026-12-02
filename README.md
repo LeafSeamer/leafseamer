@@ -566,6 +566,16 @@ leafseamer start --data-dir /var/lib/leafseamer --schedule-poll-profile /etc/lea
 
 每行保留稳定逻辑身份、来源记录键、采用的导入号和原始展示时间。应用差异只更新展示草稿；发布、激活和执行有各自的入口。
 
+### 回退一次已应用的展示导入
+
+显式迁移至 Schema 53 后，具有目标定义 `schedule.edit` 权限且近期完成认证的人员，可在同一本机排期接口回退一次导入。先通过 `get-display-draft` 取得当时应用产生的草稿完整 `ref` 和当前草稿修订号。
+
+1. 通过 `create-context` 为 `previewDisplayRollback` 申请上下文。调用 `preview-display-rollback`，传入 `schedule_id`、`definition_id`、`applied_draft_ref`、`expected_revision` 和 `context`。返回的 `changes` 只涉及当时实际采用的行，`before` 为当前行，`after` 为拟恢复的原行，空值表示行缺失。两侧相同的行省略。
+2. 审阅每项的来源、导入号、标题和时间。标为 `conflict` 的行在后续修订中已有其他内容，`expected` 显示原导入写入的行。可跳过冲突项并选择其余变更；提交含冲突项的选择会返回 409，整次提交回滚。
+3. 为 `applyDisplayRollback` 申请独立上下文。调用 `apply-display-rollback`，传入相同目标身份、预览的 `diff_ref`、`expected_revision`、递增的 `selected` 序号、`confirm_removals` 和 `context`。选择移除行需显式确认。草稿已变化时须重新预览。同一幂等键重试原请求可查回首次结果。
+
+回退会生成下一版展示草稿。恢复的行保留原逻辑身份及导入号，其他来源的行保持原有相对次序。已发布内容、当前激活版本和场次继续沿用原记录。要让回退结果生效，还需按下节分别发布和激活。
+
 ### 本机排期
 
 显式迁移至 Schema 37 后，在受保护回环监听配置中启用 `public_api.local_schedules`，即可通过 `POST /auth/local-schedules/v1` 发布、激活和读取固定偏移的单次排期。请求使用 TLS 1.3、当前 Seamer 的 Bearer 令牌及规范 JSON `{operation, request}`，成功响应为 `{result}`。

@@ -8,6 +8,34 @@ const revision=v=>typeof v==='string' && /^[1-9][0-9]{0,14}$(?![\s\S])/.test(v);
 const shape=(v,keys)=>v && typeof v==='object' && !Array.isArray(v) && Object.keys(v).sort().join(',')===keys;
 const view=row=>({title:row.title,display_time:row.display_time});
 const maxRows=10000;
+const rowsById=rows=>new Map(rows.map(row=>[row.logical_item_id,row]));
+function checkSelection({expected_revision,selected,confirm_removals}){
+ need((expected_revision===null||revision(expected_revision))&&typeof confirm_removals==='boolean'&&Array.isArray(selected)&&
+  selected.length>0&&selected.length<=2*maxRows&&selected.every((v,i)=>Number.isInteger(v)&&v>=0&&(i===0||v>selected[i-1])),'request');
+}
+
+// 保留现存行的相对次序。恢复的行优先跟随原有前邻，否则置于原有后邻之前。
+function restoreOrder(current,prior,added){
+ if(!added.size)return [...current.values()];
+ const groups=new Map(),leading=[];
+ let anchor=null,firstSurvivor=null;
+ for(const row of prior){
+  const id=row.logical_item_id;
+  if(added.has(id)){
+   if(anchor===null)leading.push(row);
+   else groups.get(anchor).push(row);
+  }else if(current.has(id)){
+   anchor=id;firstSurvivor??=id;groups.set(id,[]);
+  }
+ }
+ const ordered=firstSurvivor===null?[...leading]:[];
+ for(const [id,row] of current){
+  if(added.has(id))continue;
+  if(id===firstSurvivor)ordered.push(...leading);
+  ordered.push(row,...(groups.get(id)??[]));
+ }
+ return ordered;
+}
 
 function encode(value){
  const text=canonical(value);
@@ -29,7 +57,7 @@ export function readDisplayDraft(db,scope,schedule,version=null){
    db.prepare('SELECT * FROM schedule_display_draft WHERE schedule_id=? AND revision=?').get(schedule,Number(version));
   return original(scope,row);
 }
-export function displayDraftStore({db,scope,writer,authorize,authority}){
+export function displayDraftStore({db,scope,writer,authorize,authority,rollbackEnabled}){
  const reference=(id,revision,digest)=>({scope,id,revision,digest});
  const draft=(schedule,version)=>readDisplayDraft(db,scope,schedule,version);
  function diff(ref,schedule,definition){
@@ -58,7 +86,7 @@ export function displayDraftStore({db,scope,writer,authorize,authority}){
    let result;
    if(prior){
     need(prior.request_digest===checksum,'request_conflict');
-    result=prior.draft_revision===null?original(db.prepare('SELECT * FROM schedule_display_diff WHERE diff_id=?').get(prior.diff_id)):
+    result=prior.draft_revision===null?original(scope,db.prepare('SELECT * FROM schedule_display_diff WHERE diff_id=?').get(prior.diff_id)):
      draft(schedule_id,String(prior.draft_revision));
     need(result,'integrity');
    }else{
@@ -83,7 +111,73 @@ export function displayDraftStore({db,scope,writer,authorize,authority}){
    return result;
   });
  }
+ function saveDiff(body){
+  const [text,checksum]=encode(body);
+  db.prepare('INSERT INTO schedule_display_diff VALUES(?,?,?,?,?,?)').run(body.diff_id,body.schedule_id,body.definition_id,body.snapshot_ref.id,text,checksum);
+  return {body,ref:reference(body.diff_id,'1',checksum)};
+ }
+ function saveDraft(input,base,rows){
+  need(rows.length<=maxRows,'display_size');
+  const version=String(Number(input.expected_revision??0)+1);need(revision(version),'capacity');
+  const {schedule_id,definition_id,diff_ref,selected,confirm_removals}=input;
+  const body={format:'leafseamer.display-schedule-draft/1',scope,schedule_id,definition_id,revision:version,
+   prior_ref:base?.ref??null,diff_ref,selected,confirm_removals,rows};
+  const [text,checksum]=encode(body);
+  db.prepare('INSERT INTO schedule_display_draft VALUES(?,?,?,?,?)').run(schedule_id,Number(version),diff_ref.id,text,checksum);
+  return {body,ref:reference(schedule_id,version,checksum)};
+ }
+ function checkedDraft(scheduleId,ref){
+  need(revision(ref?.revision),'request');
+  const result=draft(scheduleId,ref.revision);
+  need(result&&same(result.ref,ref),'version_conflict');return result;
+ }
  return {
+  ...(rollbackEnabled&&{
+   previewDisplayRollback(handle,input){
+    const {schedule_id,definition_id,expected_revision,applied_draft_ref}=input;
+    need(revision(expected_revision),'request');
+    return mutation(handle,'previewDisplayRollback',input,()=>{
+     const base=draft(schedule_id);need(base?.ref.revision===expected_revision,'version_conflict');
+     const applied=checkedDraft(schedule_id,applied_draft_ref);
+     const imported=diff(applied.body.diff_ref,schedule_id,definition_id).body;
+     need(imported.format==='leafseamer.display-import-diff/1','version_conflict');
+     const previous=applied.body.prior_ref?checkedDraft(schedule_id,applied.body.prior_ref).body.rows:[];
+     const prior=rowsById(previous),written=rowsById(applied.body.rows),current=rowsById(base.body.rows);
+     const changes=[];
+     for(const index of applied.body.selected){
+      const {logical_item_id,source_record_key}=imported.changes[index];
+      const after=prior.get(logical_item_id)??null,before=current.get(logical_item_id)??null,expected=written.get(logical_item_id)??null;
+      if(same(before,after))continue;
+      const conflict=!same(before,expected);
+      const kind=conflict?'conflict':after===null?'removed':before===null?'added':'changed';
+      changes.push({kind,logical_item_id,source_record_key,before,after,...(conflict&&{expected})});
+     }
+     return saveDiff({format:'leafseamer.display-rollback-diff/1',scope,diff_id:randomUUID(),revision:'1',schedule_id,definition_id,
+      source_ref:imported.source_ref,snapshot_ref:imported.snapshot_ref,base_draft_ref:base.ref,applied_draft_ref,changes});
+    });
+   },
+   applyDisplayRollback(handle,input){
+    checkSelection(input);
+    return mutation(handle,'applyDisplayRollback',input,()=>{
+     const {schedule_id,definition_id,expected_revision,diff_ref}=input,base=draft(schedule_id);
+     const reviewed=diff(diff_ref,schedule_id,definition_id).body;
+     need(reviewed.format==='leafseamer.display-rollback-diff/1'&&base?.ref.revision===expected_revision&&same(base.ref,reviewed.base_draft_ref),'version_conflict');
+     const rows=rowsById(base.body.rows),added=new Set();
+     for(const index of input.selected){
+      const change=reviewed.changes[index];need(change,'request');
+      need(change.kind!=='conflict','version_conflict');
+      if(change.kind==='removed'){need(input.confirm_removals,'removal_confirmation');rows.delete(change.logical_item_id);}
+      else{
+       if(change.kind==='added')added.add(change.logical_item_id);
+       rows.set(change.logical_item_id,change.after);
+      }
+     }
+     const priorRef=checkedDraft(schedule_id,reviewed.applied_draft_ref).body.prior_ref;
+     const previous=added.size&&priorRef?checkedDraft(schedule_id,priorRef).body.rows:[];
+     return saveDraft(input,base,restoreOrder(rows,previous,added));
+    });
+   }
+  }),
   getImportSourceStatus(handle,sourceId){
    need(id(sourceId),'request');
    return writer(()=>{
@@ -114,18 +208,15 @@ export function displayDraftStore({db,scope,writer,authorize,authority}){
      logical_item_id:old.logical_item_id,before:view(old),after:null});
     const diff_id=randomUUID(),body={format:'leafseamer.display-import-diff/1',scope,diff_id,revision:'1',schedule_id,definition_id,
      source_ref:saved.source_ref,snapshot_ref,base_draft_ref:base?.ref??null,empty_source:saved.capture.row_count===0,changes};
-    const [text,checksum]=encode(body);
-    db.prepare('INSERT INTO schedule_display_diff VALUES(?,?,?,?,?,?)').run(diff_id,schedule_id,definition_id,snapshot_ref.id,text,checksum);
-    return {body,ref:reference(diff_id,'1',checksum)};
+    return saveDiff(body);
    });
   },
   applyDisplayImport(handle,input){
    const {schedule_id,definition_id,diff_ref,expected_revision,selected,confirm_removals}=input;
-   need((expected_revision===null||revision(expected_revision))&&typeof confirm_removals==='boolean'&&Array.isArray(selected)&&
-    selected.length>0&&selected.length<=2*maxRows&&selected.every((v,i)=>Number.isInteger(v)&&v>=0&&(i===0||v>selected[i-1])),'request');
+   checkSelection(input);
    return mutation(handle,'applyDisplayImport',input,bound=>{
     const reviewed=diff(diff_ref,schedule_id,definition_id).body,base=draft(schedule_id);
-    need((base?.ref.revision??null)===expected_revision&&same(base?.ref??null,reviewed.base_draft_ref),'version_conflict');
+    need(reviewed.format==='leafseamer.display-import-diff/1'&&(base?.ref.revision??null)===expected_revision&&same(base?.ref??null,reviewed.base_draft_ref),'version_conflict');
     const rows=new Map((base?.body.rows??[]).map(row=>[row.logical_item_id,row]));
     for(const index of selected){
      const change=reviewed.changes[index];need(change,'request');
@@ -133,14 +224,8 @@ export function displayDraftStore({db,scope,writer,authorize,authority}){
      else rows.set(change.logical_item_id,{mode:'display_only',logical_item_id:change.logical_item_id,source_id:reviewed.source_ref.id,
       source_record_key:change.source_record_key,import_id:reviewed.snapshot_ref.id,...change.after});
     }
-    need(rows.size<=maxRows,'display_size');
-    const version=String(Number(expected_revision??0)+1);need(revision(version),'capacity');
-    const body={format:'leafseamer.display-schedule-draft/1',scope,schedule_id,definition_id,revision:version,
-     prior_ref:base?.ref??null,diff_ref,selected,confirm_removals,rows:[...rows.values()]};
-    const [text,checksum]=encode(body);
     if(!bound)db.prepare('INSERT INTO schedule_identity VALUES(?,?)').run(schedule_id,definition_id);
-    db.prepare('INSERT INTO schedule_display_draft VALUES(?,?,?,?,?)').run(schedule_id,Number(version),diff_ref.id,text,checksum);
-    return {body,ref:reference(schedule_id,version,checksum)};
+    return saveDraft(input,base,[...rows.values()]);
    });
   },
   getDisplayDiff(handle,input){return read(handle,input,'getDisplayDiff',()=>diff(input.diff_ref,input.schedule_id,input.definition_id));},

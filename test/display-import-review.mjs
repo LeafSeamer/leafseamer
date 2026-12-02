@@ -22,7 +22,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assertCurrentInTransaction(){return digest(material.snapshot);}}});
  const f=clockFixture(store.authenticationClock.scope,null,{sampleWindowPolicy:'authentication-clock-sample/2'});
  const clock=startAuthenticationClock(f.source,store.authenticationClock,f.provider,{schedule:false});
- let app,expectedView;
+ let app,expectedView,restoredDraft;
  try{
   const session=id(),stamp=ns=>new Date(Number(ns/1000000n)).toISOString(),now=clock.current();
   const handle={issuer_service_id:issuer.service_id,token_binding_digest:digest(id()),snapshot:{...issuer,
@@ -144,17 +144,54 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assert.deepEqual((await getVersion(null)).rows,v4.body.rows);
   assert.deepEqual((await post('get',{schedule_id,version:null})).activation.body.schedule_version_ref,published.ref);
   assert.deepEqual(await getVersion('1'),expectedView);
+  const rollbackPreview=await newContext('previewDisplayRollback',restricted),rollbackApply=await newContext('applyDisplayRollback',restricted);
+  const rollbackInput=(applied,rev)=>({...target,applied_draft_ref:applied.ref,expected_revision:rev,
+   context:{context_id:rollbackPreview,idempotency_key:id()}});
+  const undo=(input,status=200)=>post('preview-display-rollback',input,status,restricted);
+  const submitInput=(review,revision,selected,confirm_removals=false)=>({...target,diff_ref:review.ref,expected_revision:revision,selected,confirm_removals,
+   context:{context_id:rollbackApply,idempotency_key:id()}});
+  const submit=(input,status=200)=>post('apply-display-rollback',input,status,restricted);
+  const undoRemoval=rollbackInput(v4,'4');
+  const inverse=await undo(undoRemoval);
+  assert.deepEqual(inverse.body.changes.map(c=>c.kind),['added','added']);
+  assert.deepEqual(inverse.body.changes.map(c=>c.after),partial.body.rows.slice(0,2));
+  assert.deepEqual(await post('get-display-diff',{...target,diff_ref:inverse.ref}),inverse);
+  await post('apply-display-import',applyInput(inverse,'4',[0]),409);
+  await undo({...undoRemoval,applied_draft_ref:{...v4.ref,digest:digest('mismatch')},context:{...undoRemoval.context,idempotency_key:id()}},409);
+  const commitUndo=submitInput(inverse,'4',[0,1]);
+  await submit({...commitUndo,context:{...commitUndo.context,context_id:ac}},403);
+  const v5=await submit(commitUndo);
+  assert.deepEqual(v5.body.rows,partial.body.rows);
+  assert.deepEqual(await undo(undoRemoval),inverse);
+  assert.deepEqual(await submit(commitUndo),v5);
+  const selectedEarlier=await undo(rollbackInput(v1,'5'));
+  assert.deepEqual(selectedEarlier.body.changes.map(c=>c.kind),['conflict','removed']);
+  const stale=await undo(rollbackInput(partial,'5'));
+  await submit(submitInput(selectedEarlier,'5',[0,1],true),409);
+  await submit(submitInput(selectedEarlier,'5',[1]),422);
+  const v6=await submit(submitInput(selectedEarlier,'5',[1],true));
+  assert.deepEqual(v6.body.rows,[partial.body.rows[0],v2.body.rows[2]]);
+  await submit(submitInput(stale,'5',[0]),409);
+  const last=await undo(rollbackInput(partial,'6'));
+  restoredDraft=await submit(submitInput(last,'6',[0]));
+  assert.deepEqual(restoredDraft.body.rows,[v1.body.rows[0],v2.body.rows[2]]);
+  assert.deepEqual(await getVersion('1'),expectedView);
+  assert.deepEqual((await getVersion(null)).rows,v4.body.rows);
+  assert.deepEqual((await post('get',{schedule_id,version:null})).activation.body.schedule_version_ref,published.ref);
  }finally{await app?.close();clock.stop();store.close();}
  const db=new Database(path.join(directory,'seamer.sqlite'),{readonly:true});
  try{
   for(const [table,count] of Object.entries({schedule_version:2,schedule_activation:1,schedule_occurrence:1,schedule_execution_admission:0}))
    assert.equal(db.prepare('SELECT count(*) FROM '+table).pluck().get(),count,table);
-  assert.equal(db.prepare('SELECT count(*) FROM schedule_display_draft').pluck().get(),4);
+  assert.equal(db.prepare('SELECT count(*) FROM schedule_display_draft').pluck().get(),7);
  }finally{db.close();}
  const reopened=openStorage(directory,{draftAuthority:{authorizeInTransaction({scope,operation_id,definition_id,context_id}){
   assert.equal(operation_id,'getSchedule');assert.equal(definition_id,expectedView.definition_id);
   return {scope,operation_id,definition_id,context_id,request_epoch:identity.request_epoch};
  }}});
- try{assert.deepEqual(reopened.schedules.getDisplayVersion(null,expectedView.schedule_id,'1'),expectedView);}
+ try{
+  assert.deepEqual(reopened.schedules.getDisplayVersion(null,expectedView.schedule_id,'1'),expectedView);
+  assert.deepEqual(reopened.schedules.getDisplayDraft(null,{schedule_id:expectedView.schedule_id,definition_id:expectedView.definition_id,version:null}),restoredDraft);
+ }
  finally{reopened.close();}
 }

@@ -14,7 +14,6 @@ const revokeOperation='revokeRunApproval';
 const armOperation='armRun';
 const resumeOperation='resumeRun';
 const scheduleOperations=new Map([['publishSchedule','schedule.publish'],['activateSchedule','schedule.activate']]);
-const displayOperations=new Set(['previewDisplayImport','applyDisplayImport']);
 const supported=new Set(['auth.manage','auth.read','request.create','request.read','definition.read','definition.edit','definition.publish','run.manage','run.read','run.approve','run.approval.revoke','run.arm',
  'run.resume','schedule.read','schedule.edit','schedule.import',...scheduleOperations.values()]);
 const utc=v=>BigInt(Date.parse(v))*1000000n;
@@ -44,6 +43,8 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
   operation===revokeOperation&&Number(service.schema_revision)>=8;
  const scheduleEnabled=Number(service.schema_revision)>=36;
  const displayEnabled=Number(service.schema_revision)>=50;
+ const displayOperations=new Set(['previewDisplayImport','applyDisplayImport']);
+ if(Number(service.schema_revision)>=53){displayOperations.add('previewDisplayRollback');displayOperations.add('applyDisplayRollback');}
  const resumeEnabled=Number(service.schema_revision)>=41;
  const privateHumanOperation=operation=>privateApprovalOperation(operation)||operation===armOperation&&Number(service.schema_revision)>=14||
   scheduleEnabled&&scheduleOperations.has(operation)||displayEnabled&&displayOperations.has(operation)||resumeEnabled&&operation===resumeOperation;
