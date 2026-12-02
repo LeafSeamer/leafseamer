@@ -143,10 +143,10 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
  const validHost=value=>value===site.host||value===authority;
  const observe=error=>{try{onFailure?.({name:error?.name??'Error',code:error?.reason??error?.code??'http_internal'});}catch{}};
  const empty=(res,status)=>{if(!res.headersSent&&!res.destroyed){res.writeHead(status,{'Cache-Control':'no-store','Content-Length':'0',Connection:'close'});res.end();}};
- async function reply(res,request,status,data=null,code=null,beforeSend=()=>{},extraHeaders=[]){
+ async function reply(res,request,status,data=null,code=null,beforeSend=()=>{},extraHeaders=[],diagnostics=[]){
   const id=crypto.randomUUID(),context=request.operation_id==='createRequestContext';
   const body=Buffer.from(JSON.stringify(context?{request_id:id,service_id:service.service_id,service_boot_id:bootId,protocol_version:selection.contract_id,selection,
-   ...(code?{error:{code,message_key:code.toLowerCase(),request_id:id,details:{},existing_command_id:null,existing_operation_id:null,retry_advice:'do_not_retry'}}:{data})}:code?{code,correlation_id:id,diagnostics:[]}:data));
+   ...(code?{error:{code,message_key:code.toLowerCase(),request_id:id,details:{},existing_command_id:null,existing_operation_id:null,retry_advice:'do_not_retry'}}:{data})}:code?{code,correlation_id:id,diagnostics}:data));
   const headers=[['content-type','application/json'],['content-length',String(body.length)],['cache-control','no-store'],['connection','close'],['x-content-type-options','nosniff'],['x-leafseamer-contract',selection.contract_id],['x-leafseamer-contract-digest',selection.contract_digest]];
   headers.push(...extraHeaders);await adapter.decodeResponse(body,adapter.prepareResponse(request,String(status),headers));
   if(closed||res.destroyed)return;beforeSend();if(!res.headersSent){res.writeHead(status,Object.fromEntries(headers));res.end(body);}
@@ -351,8 +351,12 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
     if(!target)fail('run_missing');
     result=target.lookup(handle,body);confirm=()=>target.lookup(handle,body);
    }else if(publishing){
-    if(!publications)fail('publication_source_unavailable');result=await publications.publish(handle,definition,body);status=201;
+    if(!publications)fail('publication_source_unavailable');
     confirm=()=>authorization.confirmDraftResult({authentication:handle,operation_id:op,definition_id:definition,context_id:body.context.context_id});
+    result=await publications.publish(handle,definition,body,(diagnostic,verify)=>
+     reply(res,request,422,null,'PROGRAM_COMPILE_REJECTED',()=>{confirm();verify();},[],[diagnostic]));
+    if(result===null)return;
+    status=201;
    }else if(['getDefinitionVersion','getPublishedArtifact','getCompiledProgram','getIndependenceProof'].includes(op)){
     if(!publications)fail('publication_source_unavailable');
     const {definition_version,proof_id}=request.parameters.path;

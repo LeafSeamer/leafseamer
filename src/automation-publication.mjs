@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import canonicalize from 'canonicalize';
 import {validateAutomationModel} from './sdk/automation-program.mjs';
-import {freeze} from './automation-expression.mjs';
+import {CompileError,freeze} from './automation-expression.mjs';
+import {ConfigurationValidationError} from './validation/configuration-validator.mjs';
 import {compileProgram} from './automation-compiler.mjs';
 
 export class PublicationError extends Error {constructor(code){super(code);this.name='PublicationError';this.code=code;}}
@@ -54,7 +55,10 @@ export function publicationInputs(draft,snapshot){
  return {snapshot:fixed,schemas,inputs,actions};
 }
 export function derivePublication(draft,version,snapshot){
- const input=publicationInputs(draft,snapshot),policy=draft.content.policy_ref;
+ return compilePublication(draft,version,publicationInputs(draft,snapshot));
+}
+export function compilePublication(draft,version,input){
+ const policy=draft.content.policy_ref;
  const compiled=compileProgram({definition_id:draft.definition_id,definition_version:version,policy_ref:{id:policy.object_id,revision:policy.revision,digest:policy.digest},program:draft.content.program,
   input_bindings:input.inputs,action_bindings:input.actions,alias_table:input.snapshot.alias_table});
  const steps=new Map(allSteps(compiled.compiled.program).map(step=>[step.step_id,step])),actions=new Map(input.actions.map(binding=>[binding.binding_id,binding])),inputs=new Map(input.inputs.map(binding=>[binding.binding_id,binding]));
@@ -78,6 +82,28 @@ export async function validateStaticParameters(derived){
  const execution=derived.compiled.parameterExecution({snapshots:new Map(),schemas:derived.input.schemas});
  for(const step of derived.steps.values())if(step.kind==='action'){
   const plan=derived.compiled.stepPlan(step.step_id);
-  if(plan.parameters.every(parameter=>parameter.value.references.length===0))need((await execution.resolve(step.step_id)).status==='validated','publication_parameters');
+  if(plan.parameters.some(parameter=>parameter.value.references.length))continue;
+  try{need((await execution.resolve(step.step_id)).status==='validated','publication_parameters');}
+  catch(error){
+   if(error instanceof ConfigurationValidationError&&error.code==='extension_configuration_schema_rejected')
+    throw new CompileError('parameter_schema_rejected',step.step_id);
+   throw error;
+  }
  }
+}
+
+const diagnosticFields=new Map([
+ ['parallel_resource_conflict',''],['dependency_order',''],['action_binding','/action_binding_id'],
+ ['parameter_slot','/parameter_bindings'],['parameter_overlap','/parameter_bindings'],
+ ['parameter_type','/parameter_bindings'],['parameter_schema_rejected',''],
+]);
+export function publicationDiagnostic(program,error){
+ if(!(error instanceof CompileError)||!diagnosticFields.has(error.code))return null;
+ const sections=program.kind==='rule'?program.groups.map((group,i)=>[group.steps,'/program/groups/'+i+'/steps']):
+  program.transitions.flatMap((transition,i)=>['exit','transition','enter'].map(key=>[transition[key],'/program/transitions/'+i+'/'+key]));
+ for(const [steps,path] of sections){
+  const index=steps.findIndex(step=>step.step_id===error.path);
+  if(index>=0)return checked('CompileDiagnostic',{code:error.code,definition_path:path+'/'+index+diagnosticFields.get(error.code),related_paths:[],budget:null});
+ }
+ return null;
 }

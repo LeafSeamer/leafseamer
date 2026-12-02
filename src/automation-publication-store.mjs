@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import canonicalize from 'canonicalize';
 import {freeze} from './automation-expression.mjs';
-import {need,hash,same,checked,derivePublication,validateStaticParameters} from './automation-publication.mjs';
+import {need,hash,same,checked,derivePublication,publicationInputs,compilePublication,publicationDiagnostic,validateStaticParameters} from './automation-publication.mjs';
 
 const decode=(body,digest)=>{const value=JSON.parse(body);need(canonicalize(value)===body&&hash(value)===digest,'publication_integrity');return freeze(value);};
 const contentRef=value=>({id:crypto.randomUUID(),revision:'1',digest:hash(value)});
@@ -88,7 +88,7 @@ export function automationPublicationStore({db,service,isOpen,authority,source=n
    need(isOpen()&&db.open&&db.inTransaction,'publication_store_closed');
    return historical(id,version,withEvaluator);
   },
-  async publish(authentication,id,request){
+  async publish(authentication,id,request,onCompileRejection=null){
    available();checked('LifecycleId',id);const body=checked('LifecyclePublish',request);need(pending<4,'publication_capacity');pending++;
    let observation=null;
    try{
@@ -109,10 +109,28 @@ export function automationPublicationStore({db,service,isOpen,authority,source=n
     if(prepared.existing)return prepared.existing;
     const material=approvedBindings?.(prepared.draft);
     const snapshot=material?material.snapshot:await source.resolve(freeze({scope,definition_id:id,draft:prepared.draft}));available();
-    const derived=derivePublication(prepared.draft,prepared.version,snapshot);await validateStaticParameters(derived);available();
-    const fixed=derived.input.snapshot,binding=freeze({scope,definition_id:id,source_draft_revision:prepared.draft.revision,content_digest:prepared.draft.content_digest,selection_digest:prepared.draft.selection_digest,snapshot:fixed});
+    const input=publicationInputs(prepared.draft,snapshot),fixed=input.snapshot;
+    const binding=freeze({scope,definition_id:id,source_draft_revision:prepared.draft.revision,content_digest:prepared.draft.content_digest,selection_digest:prepared.draft.selection_digest,snapshot:fixed});
+    let derived,diagnostic;
+    try{
+     derived=compilePublication(prepared.draft,prepared.version,input);await validateStaticParameters(derived);
+    }catch(error){
+     diagnostic=onCompileRejection&&publicationDiagnostic(prepared.draft.content.program,error);
+     if(!diagnostic)throw error;
+    }
+    available();
     if(material)observation=await material.observe();
     const checkSource=()=>need((observation?observation.assertCurrentInTransaction():source.assertCurrentInTransaction(binding))===hash(fixed),'publication_source_changed');
+    if(diagnostic){
+     const verify=()=>writer(()=>{
+      const proof=authorize(authentication,'publishDefinition',id,body.context.context_id);
+      need(same(proof,prepared.proof),'publication_authorization_changed');
+      const existing=prior(prepared.identity,requestDigest,authentication,id);if(existing)return existing;
+      authorize(authentication,'getDraft',id,null);cas(draft(id),body);checkSource();return null;
+     });
+     const existing=verify();if(existing)return existing;
+     await onCompileRejection(diagnostic,()=>need(!verify(),'publication_idempotency_conflict'));return null;
+    }
     return writer(()=>{
      const proof=authorize(authentication,'publishDefinition',id,body.context.context_id);need(same(proof,prepared.proof),'publication_authorization_changed');
      const existing=prior(prepared.identity,requestDigest,authentication,id);if(existing){need(same(proof,authorize(authentication,'publishDefinition',id,body.context.context_id)),'publication_authorization_changed');return existing;}

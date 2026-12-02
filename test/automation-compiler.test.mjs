@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {compileProgram} from '../dist/automation-compiler.mjs';
+import {publicationDiagnostic} from '../dist/automation-publication.mjs';
 import {evaluateScheduledCondition,evaluateTriggerCondition} from '../dist/automation-trigger-condition.mjs';
 import {selectedExecutionSteps} from '../dist/automation-execution-store.mjs';
 import {source,action,step,delay,input,reference,literal,ref,digest} from './automation-program-fixture.mjs';
@@ -39,7 +40,9 @@ test('aliases use segments, verify digest and reveal parallel resource conflicts
  value=source();value.alias_table.entries=[{logical:'a',physical:'a/c'}];value.alias_table.ref.digest=digest(value.alias_table.entries);assert.throws(()=>compileProgram(value),{code:'alias_recursive'});
  value=source();value.program.groups[0].mode='parallel';const other=action('other');value.action_bindings.push(other);value.program.groups[0].steps[1].action_binding_id='other';
  value.action_bindings[0].footprint.writes=['device/a'];other.footprint.reads=['device/ab'];assert.doesNotThrow(()=>compileProgram(value));
- other.footprint.reads=['device/a/sub'];assert.throws(()=>compileProgram(value),{code:'parallel_resource_conflict'});
+ other.footprint.reads=['device/a/sub'];assert.throws(()=>compileProgram(value),error=>{
+  assert.deepEqual(publicationDiagnostic(value.program,error),{code:'parallel_resource_conflict',definition_path:'/program/groups/0/steps/1',related_paths:[],budget:null});return true;
+ });
 });
 test('parameter slots, overlap, types and producer schemas are checked',()=>{
  let value=source();value.program.groups[0].steps[0].parameter_bindings=[{target_pointer:'/missing',value:literal}];assert.throws(()=>compileProgram(value),{code:'parameter_slot'});

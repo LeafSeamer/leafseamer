@@ -247,6 +247,8 @@ Schema 33 增加执行完成通知的本机交付回执。停机显式迁移后�
 
 公开发布要求已许可 Origin 和 Seamer 独立 CSRF。包含 publishDefinition 的 context 响应通过 `X-CSRF-Token` 返回仅本监听有效的凭据，绑定 context、定向令牌、Origin、服务与 boot；context 创建也必须携带许可 Origin。发布时原样发送该头，换令牌、换 Origin、换 context 或重启监听不能复用。CORS 显式公开该头，不共享 Controller 的 Cookie 或 CSRF。SDK 草稿客户端已提供发布及三项历史读取；响应丢失后使用原请求身份查原，不自动重新发布。
 
+发布接口以 HTTP 422 和 `PROGRAM_COMPILE_REJECTED` 返回经确认的草稿编译拒绝。每项 `diagnostics` 包含原因代码和相对于草稿内容的 JSON Pointer。当前可定位并行资源冲突、依赖顺序、动作绑定、参数绑定目标或类型以及静态参数 Schema 不匹配。服务在发出诊断前复核人员权限、草稿修订、原请求结果及绑定来源。该次拒绝不写入发布结果，预留的版本号可有空缺。
+
 实际文件库与 HTTPS 检查覆盖迁移回滚、逐写失败及静默遗漏、CAS、撤权、来源变化、并发同 key、版本空号、重启历史、提交后响应拒绝和 CSRF 绑定。发布正例的身份与来源为合成测试提供者；当前人员授权与缺来源拒绝另由产品本地权限模块验证。权威绑定注册／批准提供者、真实身份到批准来源的完整发布链、发布 GUI、RunGrant、运行保护和设备验收仍未完成。
 
 旧 NodeCG 实现及历史保留于 [leafseamer-legacy](https://github.com/ikenainanodesu/leafseamer-legacy)。本仓尚未导入旧业务源码；后续复用时逐项记录来源、历史映射和必要许可声明。
