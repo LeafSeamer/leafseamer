@@ -316,7 +316,7 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
  const scheduledAdmission=config.scheduled_admission===true;
  const recoveryReconciliation=config.recovery_reconciliation===true;
  const recoveryExecute=config.recovery_execute===true;
- const nativeReceiver=config.source_reference_capture&&(scheduledAdmission||recoveryReconciliation||process.env.LEAFSEAMER_EVENT_RECEIVER_NATIVE_TEST==='1');
+ const nativeReceiver=config.source_reference_capture&&(config.drop_submission_reply||scheduledAdmission||recoveryReconciliation||process.env.LEAFSEAMER_EVENT_RECEIVER_NATIVE_TEST==='1');
  const nativeReferenceAssets=nativeReceiver?process.env.LEAFSEAMER_SUPERVISOR_DIST:null;
  if(nativeReceiver)assert.ok(config.first_enrollment&&nativeReferenceAssets&&path.isAbsolute(nativeReferenceAssets));
  let referenceWitness=null;
@@ -931,7 +931,7 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
      while(performance.now()<until){
       const failure=frames.find(f=>f.event==='automation-target-failed');
       if(failure){
-       const trace=frames.filter(frame=>['automation-target-ready','automation-target-accepted','automation-target-stage'].includes(frame.event));
+       const trace=frames.filter(frame=>['automation-target-ready','automation-target-accepted','automation-submit-reply-dropped','automation-submit-found','automation-target-stage'].includes(frame.event));
        assert.fail(JSON.stringify({code:failure.code,cause:failure.cause,close_reason:failure.close_reason,stages:trace.map(({event,stage,remaining_ms,disposition,reported_ms})=>
         ({event,stage,remaining_ms,disposition,reported_ms}))}));
       }
@@ -960,6 +960,14 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
      }while(performance.now()<adoptionUntil);
      assert.deepEqual(submission?.adjudication?.command_ref,settled.reference);
      assert.equal(submission?.terminal?.state.outcome,'succeeded');
+     if(config.drop_submission_reply){
+      assert.equal(execution.reconciliation_required,true);
+      assert.equal(execution.completion,null);
+      assert.equal(execution.protection,'execution_runtime_unavailable');
+      frames.push({event:'native-automation-target-dispatch',reference:settled.reference,grant_ref:grantRef,
+       terminal:submission.terminal,receiver_reference:nativeReceiver?'native':'fixture'});
+      await controller('finish');return;
+     }
      if(recoveryReconciliation){
       assert.equal(execution.reconciliation_required,true);
       assert.equal(execution.completion,null);
