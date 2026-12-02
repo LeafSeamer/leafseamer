@@ -28,7 +28,15 @@ async function inspectStep(origin,ca,bearer,request,status='200'){
  const response=await requestHttps(origin,ca,{target:'/auth/local-run-approvals/v1',method:'POST',body,
   headers:[bearer,['content-type','application/json'],['content-length',String(body.length)]]});
  assert.equal(response.status,status,response.body.toString());
- if(status==='200')return JSON.parse(response.body).result;
+ const target='/api/v1/runs/'+encodeURIComponent(request.run_id)+'/executions/'+encodeURIComponent(request.execution_id)+'/steps/'+encodeURIComponent(request.step_id);
+ const published=await requestHttps(origin,ca,{target,method:'GET',headers:[bearer,
+  ['x-leafseamer-contract',contractSelection.contract_id],['x-leafseamer-contract-digest',contractSelection.contract_digest]]});
+ assert.equal(published.status,status,published.body.toString());
+ if(status==='200'){
+  const local=JSON.parse(response.body).result;
+  assert.deepEqual(JSON.parse(published.body),local);
+  return local;
+ }
 }
 async function verifyRecovery({seamer,controller,frames,origin,ca,bearer,refresh,armed,executionId,original,terminal,approval,proposalRequest,controllerBinding,executeNew=false}){
  function send(operation,input){
@@ -347,7 +355,7 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
   const armedDispatch=config.verify_armed_target_dispatch===true;
   const managedSubscriptions=config.first_enrollment&&config.incremental_source_event&&process.env.LEAFSEAMER_MANAGED_SOURCE_SUBSCRIPTION_TEST==='1';
   const focused=config.focused_dispatch===true;
-  if(focused)assert.ok(armedDispatch&&nativeReceiver&&!browser);
+  if(focused)assert.ok(armedDispatch&&nativeReceiver&&(!browser||config.drop_submission_reply));
   if(armedDispatch){
    assert.ok(config.source_reference_capture);
    const original=await wait(()=>frames.find(f=>f.event==='event-source-published'));
@@ -362,7 +370,7 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
    allowedOrigins:gui?[gui.origin]:[],reconcileIngest:config.verifyEventChannel===true,eventApprovals:config.incremental_source_event===true,
    receiverReference:config.source_reference_capture===true&&!nativeReceiver,nativeReferenceAssets,referenceTimeline,
    firstEnrollment:config.first_enrollment===true,armTarget:config.arm_target,executionSource,managedSubscriptions,scheduledAdmission,recoveryReconciliation,recoveryExecute});assert.notEqual(first.pid,second.pid);
-  if(browser){
+  async function configureGui(){
    const directory=path.dirname(config.request),siteFile=path.join(directory,'publication-site.json'),assets=path.join(directory,'publication-gui');
    fs.writeFileSync(siteFile,canonical({site_label:'首次配对发布联调',service_id:first.identity.service_id,database_instance_id:first.identity.database_instance_id,
     seamer:{service_id:second.identity.service_id,database_instance_id:second.identity.database_instance_id,base_url:second.apiOrigin,service_label:'本机 Seamer'}}));
@@ -371,6 +379,7 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
    assert.equal(built.status,0,[built.stderr,built.stdout,built.error?.code].join('\n'));
    await controller('configurePublicationGui',assets);
   }
+  if(browser&&!config.drop_submission_reply)await configureGui();
   await controller('bind',[{identity:second.identity,cert:materials.leaves[1].cert,origin:second.origin,server_name:'127.0.0.1',trust_bundle_digest:second.configuration.trust_bundle_digest}]);
   await seamer('bind',[{identity:first.identity,cert:materials.leaves[0].cert,origin:first.origin,server_name:'127.0.0.1',trust_bundle_digest:first.configuration.trust_bundle_digest}]);
   const armTarget=config.arm_target,actionDevice=armTarget??first.device_id;
@@ -783,15 +792,19 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
    const program=await readProgram(await refresh());
    assert.deepEqual(program.input_bindings,[input]);assert.deepEqual(program.action_bindings,[action.value]);
    assert.equal(program.program.trigger_binding_id,input.binding_id);assert.equal(digest(program),published.program_digest);
-   if(browser){
+   async function runGuiCheck(script,expected){
     const seamerSpki=crypto.createHash('sha256').update(new crypto.X509Certificate(materials.leaves[1].cert).publicKey.export({type:'spki',format:'der'})).digest('base64');
     const browserConfig=path.join(path.dirname(config.request),'publication-browser.json');
-    fs.writeFileSync(browserConfig,canonical({...browser,origin:gui.origin,seamerOrigin:second.apiOrigin,spkis:[gui.spki,seamerSpki],published,program}));
-    const driver=spawn(process.execPath,[path.join(browser.root,'test/seamer-first-pairing-publication-browser.mjs'),browserConfig],
-     {stdio:['ignore','pipe','pipe'],windowsHide:true,timeout:25000});
+    fs.writeFileSync(browserConfig,canonical({...browser,origin:gui.origin,seamerOrigin:second.apiOrigin,spkis:[gui.spki,seamerSpki],...expected}));
+    const driver=spawn(process.execPath,[path.join(browser.root,'test',script),browserConfig],
+     {stdio:['ignore','pipe','pipe'],windowsHide:true,timeout:35000});
     let stdout='',stderr='';driver.stdout.setEncoding('utf8').on('data',chunk=>stdout+=chunk);driver.stderr.setEncoding('utf8').on('data',chunk=>stderr+=chunk);
     const [code]=await once(driver,'close');assert.equal(code,0,stderr+'\n'+stdout);
-    const outcome=JSON.parse(stdout);assert.equal(outcome.bindings_digest,published.bindings_digest);assert.ok(BigInt(outcome.version)>BigInt(published.definition_version));
+    return JSON.parse(stdout);
+   }
+   if(browser&&!config.drop_submission_reply){
+    const outcome=await runGuiCheck('seamer-first-pairing-publication-browser.mjs',{published,program});
+    assert.equal(outcome.bindings_digest,published.bindings_digest);assert.ok(BigInt(outcome.version)>BigInt(published.definition_version));
     frames.push({event:'native-first-pairing-browser-publication',outcome});
    }
    const run=await seamer('createAnotherPublishedRun',{identity:await refresh(),run:published});
@@ -980,13 +993,19 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
       const stepId=execution.steps.find(step=>step.submission?.digest===submission.digest).plan.step_id;
       const query={run_id:armed.run_id,execution_id:executionId,step_id:stepId};
       const check=(input,status)=>inspectStep(second.apiOrigin,materials.ca,bearer,input,status);
-      assert.deepEqual(await check(query),{run_id:armed.run_id,execution_ref:execution.execution_ref,step_id:stepId,
+      const result=await check(query);
+      assert.deepEqual(result,{run_id:armed.run_id,execution_ref:execution.execution_ref,step_id:stepId,
        protection:execution.protection,completion_recorded:false,reconciliation_required:true,recovery_decision:null,
        submission_state:'accepted',command_ref:settled.reference,terminal:{record_ref:submission.terminal.record_ref,
         outcome:'succeeded',effect_status:'verified',resource_status:submission.terminal.state.resource_status,
         reason_code:submission.terminal.state.reason_code}});
       await check({...query,step_id:id()},'404');
       await check({...query,execution_id:id()},'404');
+      if(browser){
+       await configureGui();
+       const observed=await runGuiCheck('seamer-execution-step-browser.mjs',{query,result});
+       assert.deepEqual(observed,{record_ref:result.terminal.record_ref,cleared:true});
+      }
       const handle_id=await refresh(),principal_id=issued.principal_id;
       const prior=await seamer('localGrant',{handle_id,principal_id});
       await seamer('replaceLocalGrant',{handle_id,request:{request_id:id(),principal_id,principal_kind:'human',

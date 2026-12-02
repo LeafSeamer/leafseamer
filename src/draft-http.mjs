@@ -6,7 +6,7 @@ import {TLSSocket} from 'node:tls';
 import {createHttpAdapter} from './sdk/http.mjs';
 import {contractSelection as selection} from './sdk/index.mjs';
 import {canonical,fields,same,digest} from './runtime/auth-clock-value.mjs';
-const supported=new Set(['createRequestContext','createDefinition','getDraft','updateDraft','updateDefinitionMetadata','lookupAutomationRequest','publishDefinition','getDefinitionVersion','getPublishedArtifact','getCompiledProgram','getIndependenceProof','queryBindingCandidate','approveDefinitionBindings','getBindingApproval','revokeBindingApproval','lookupBindingApproval','createRun','getRun','getActivationSlot']);
+const supported=new Set(['createRequestContext','createDefinition','getDraft','updateDraft','updateDefinitionMetadata','lookupAutomationRequest','publishDefinition','getDefinitionVersion','getPublishedArtifact','getCompiledProgram','getIndependenceProof','queryBindingCandidate','approveDefinitionBindings','getBindingApproval','revokeBindingApproval','lookupBindingApproval','createRun','getRun','getExecutionStep','getActivationSlot']);
 const protectedWrites=new Set(['publishDefinition','approveDefinitionBindings','revokeBindingApproval']);
 const bindingView=v=>({scope:v.scope,approval_ref:{id:v.approval_id,revision:v.revision,digest:digest(v)},definition_id:v.definition_id,state:v.state,purpose:v.purpose,registration_ref:v.registration_ref,bundle_digest:v.bundle_digest,bundle:v.bundle});
 const maximumBody=16777216,maximumReserved=33554432;
@@ -393,6 +393,11 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    }else if(op==='getRun'){
     const id=request.parameters.path.run_id;
     result=runs.get(handle,id);confirm=()=>{if(!same(result,runs.get(handle,id)))fail('run_integrity');};
+   }else if(op==='getExecutionStep'){
+    if(!runs?.inspectExecutionStep)fail('run_unavailable');
+    const {run_id,execution_id,step_id}=request.parameters.path;
+    const read=()=>runs.inspectExecutionStep(handle,run_id,execution_id,step_id);
+    result=read();confirm=()=>{if(!same(result,read()))fail('run_integrity');};
    }else if(op==='getActivationSlot'){
     if(!runs?.getActivationSlot)fail('run_unavailable');
     const read=()=>{

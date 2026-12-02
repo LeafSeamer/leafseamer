@@ -34,6 +34,15 @@ const {startPeerPairingTransport}=await import(pathToFileURL(path.join(packageRo
 const {automationCommandIdentity}=await import(pathToFileURL(path.join(packageRoot,'dist','runtime','peer-automation-command.mjs')));
 const {startDraftHttp}=await import(pathToFileURL(path.join(packageRoot,'dist','draft-http.mjs')));
 const {createClient,contractSelection}=await import(pathToFileURL(path.join(packageRoot,'dist','sdk','index.mjs')));
+function publicRunClient(app,ca){
+ return createClient('seamer',contractSelection,packet=>new Promise((resolve,reject)=>{
+ const headers=Object.fromEntries([...packet.headers,['Authorization','Bearer v1.'+id()+'.'+'A'.repeat(43)]]);
+ const request=https.request(new URL(packet.target,app.origin),{method:packet.method,headers,ca,agent:false},response=>{
+  const body=[];response.on('data',chunk=>body.push(chunk));response.on('error',reject);
+  response.on('end',()=>resolve({status:String(response.statusCode),headers:Object.entries(response.headers),body:Buffer.concat(body)}));
+ });request.on('error',reject);request.end(packet.body);
+}));
+}
 async function verifyRecoveryBackup(db,fixture,executionId,unsettled){
  const copy=path.join(fixture.dir,'recovery-backup.sqlite');
  await db.backup(copy);
@@ -1406,6 +1415,11 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
           const response=await httpsRead(query,'inspect-execution-step');
           assert.equal(response.status,200);
           const inspection=response.body.result;
+          const client=publicRunClient(app,ca);
+          const readStepResult=()=>client.call('getExecutionStep',{path:query});
+          const published=await readStepResult();
+          assert.equal(published.status,'200');assert.deepEqual(published.body,inspection);
+          principalKind='service';assert.equal((await readStepResult()).status,'403');principalKind='human';
           assert.equal(inspection.recovery_decision,firstItem.decision);
           assert.equal(inspection.protection,'recovery_reserved');
           assert.equal(inspection.submission_state,null);assert.equal(inspection.command_ref,null);assert.equal(inspection.terminal,null);
@@ -1857,13 +1871,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
          const app=await startDraftHttp({cert:listener.cert,key:listener.key,bindingId:id(),service:assembly.service,bootId:boot,
           receiver:{async prepare(){return null;}},authorization:{},drafts:{},runs});
          try{
-          const client=createClient('seamer',contractSelection,packet=>new Promise((resolve,reject)=>{
-           const headers=Object.fromEntries([...packet.headers,['Authorization','Bearer v1.'+id()+'.'+'A'.repeat(43)]]);
-           const request=https.request(new URL(packet.target,app.origin),{method:packet.method,headers,ca,agent:false},response=>{
-            const body=[];response.on('data',chunk=>body.push(chunk));response.on('error',reject);
-            response.on('end',()=>resolve({status:String(response.statusCode),headers:Object.entries(response.headers),body:Buffer.concat(body)}));
-           });request.on('error',reject);request.end(packet.body);
-          }));
+          const client=publicRunClient(app,ca);
           const slot=await client.call('getActivationSlot',{path:{definition_id:draft.definition_id}});
           assert.equal(slot.status,'200');
           assert.deepEqual(slot.body,{scope,definition_id:draft.definition_id,revision:'2',active_run_id:run.run_id,definition_version:published.definition_version});

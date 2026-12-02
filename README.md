@@ -675,3 +675,5 @@ Schema 38 支持原子受理记录。受理事务将场次、激活修订、排�
 使用 `get` 返回的 `rolling.covered_through` 查看实际覆盖末日。参考时间合格且已覆盖到 UTC 日期后两天（或更早的规则结束日）时，状态为 `ready`，场次才可进入正常的运行准入流程。失去参考时间、覆盖不足或积压达到容量限制时，查看状态及对应场次的停止原因。恢复后，监视器把停机期间确定已过且尚未生成的日期记入 `missed_range`，保留原先的发布和激活记录。
 
 人员可向同一排期接口提交 `get-generation`，请求包含 `schedule_id`、`version`、`generation_id`。从 `rolling.latest_generation_id` 沿每条记录的 `body.prior_generation_id` 可查到本版各次生成的区间、场次和依据。人工改版的预览绑定当时的覆盖末日；若发布或激活时已继续延展，需重新预览并确认覆盖区间。
+
+工作台使用 product10 的 `GET /api/v1/runs/{run_id}/executions/{execution_id}/steps/{step_id}` 读取与本机 `inspect-execution-step` 相同的结果。请求携带 Seamer 定向令牌与精确契约头。服务按所属定义核验 `run.read`，恢复执行仅允许人员读取，发送响应前再次核验。
