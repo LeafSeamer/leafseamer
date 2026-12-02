@@ -460,6 +460,18 @@ Seamer 先原子登记完整请求，再经配对提交。每个目标固定绑�
 
 停机执行 `leafseamer migrate-storage --data-dir <数据库绝对目录> --to-revision 48` 后，受信嵌入程序可通过既有 `executionNotificationSink` 接收恢复完成通知。普通执行和恢复执行共用同一消费者和确认格式。请按 `event.event_id` 幂等保存原件并在自己的事务成功后返回 `ack`。确认落库前重启会重送同一通知，已确认的普通与恢复通知在重启时跳过。公共 C05 订阅及浏览器消费按其各自入口验收。
 
+### 从 PostgreSQL 读取展示排期
+
+管理员可以在安装 Seamer 的主机上导出一次展示排期。先在 PostgreSQL 准备视图 `leafseamer_export.schedule_display`。它需要三个 `text` 列：稳定、唯一且非空字符串的 `source_record_key`，非 NULL 的 `title`，以及允许 NULL 的 `display_time`。展示时间保留源文字。请使用经过审阅、只读本库数据且无外部副作用的视图，给采集账号授予该 schema 的 `USAGE` 和该视图的 `SELECT`。
+
+在受保护的 libpq 服务文件中配置连接条目。需要密码时可在条目中指定受保护的绝对路径 `passfile`。远程连接可通过 `sslmode=verify-full` 和受信 CA 验证数据库身份。以下示例使用文件中的 `schedule_read` 条目和本机安装的 PostgreSQL 客户端。（[PostgreSQL 服务文件说明](https://www.postgresql.org/docs/16/libpq-pgservice.html)）
+
+```sh
+node dist/cli.mjs capture-postgres-schedule --psql /usr/bin/psql --service-file /etc/leafseamer/pg_service.conf --service schedule_read
+```
+
+命令在只读的 `REPEATABLE READ` 事务中按源键排序。数据库语句限时 8 秒，客户端进程限时 10 秒，单次最多 10,000 行，序列化行数组最多 8 MiB。成功时标准输出包含一份 JSON，含 `rows`、`row_count` 和对 `rows` 紧凑 JSON 的 UTF-8 字节计算的 `rows_sha256`。空视图成功返回 `rows: []`。重复键、超限、超时或权限不足时，命令以非零状态退出，错误码写入标准错误，标准输出为空。采集结果用于展示和后续导入审阅；创建草稿、发布及激活排期均需独立操作。
+
 ### 本机排期
 
 显式迁移至 Schema 37 后，在受保护回环监听配置中启用 `public_api.local_schedules`，即可通过 `POST /auth/local-schedules/v1` 发布、激活和读取固定偏移的单次排期。请求使用 TLS 1.3、当前 Seamer 的 Bearer 令牌及规范 JSON `{operation, request}`，成功响应为 `{result}`。
