@@ -5,7 +5,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {canonical} from './runtime/auth-clock-value.mjs';
 import {importFirstPairingAuthorization,initializeStorage,migrateStorage,openStorage,StorageError} from './storage.mjs';
 import {capturePostgresSchedule,ScheduleCaptureError} from './postgres-schedule-capture.mjs';
-import {postgresScheduleImport} from './postgres-schedule-import.mjs';
+import {scheduleImport} from './postgres-schedule-import.mjs';
 import {startSeamer} from './server.mjs';
 import {completeLocalFirstPairing,openInstalledPublicationPolicy,openPairingClock,readLocalFile,readTrustedPairingProfile} from './trusted-pairing-profile.mjs';
 import {readProtectedIngressProfile} from './protected-ingress-profile.mjs';
@@ -152,7 +152,7 @@ try{
  const ingress=command==='start-protected-ingress'||composeCore;
  const importOptions=['--authorization-file','--controller-certificate','--seamer-certificate'];
  const capture=command==='capture-postgres-schedule';
- const importing=command==='import-postgres-schedule',readingImport=command==='get-schedule-import';
+ const importing=['import-postgres-schedule','import-sheets-schedule'].includes(command),readingImport=command==='get-schedule-import';
  if(!importing&&!readingImport&&!['capture-postgres-schedule','init-storage','migrate-storage','identity-status','import-first-pairing','start','contained-core-auth','contained-core-linux','contained-compose-linux','start-protected-ingress'].includes(command)||args.length%2)throw new Error('arguments');
  const allowed=capture?['--psql','--service-file','--service']:['--data-dir',...(composeCore?['--bootstrap-policy','--ingress-profile','--clock-evidence-profile','--pairing-profile','--first-pairing-inbox','--reference-provider','--reference-capture']:containedLinux?['--host','--port','--bootstrap-policy','--clock-evidence-profile','--pairing-profile']:command==='start'||contained?['--host','--port','--pairing-profile',...(contained?supervisorOptions:[])]:ingress?['--ingress-profile']:command==='migrate-storage'?['--to-revision']:command==='import-first-pairing'?importOptions:[])];
  if(importing||readingImport)allowed.push('--import-id');
@@ -165,7 +165,7 @@ try{
  if(!options['--data-dir']||!path.isAbsolute(options['--data-dir']))throw new Error('arguments');
  if(importing||readingImport){
   if(importing&&!options['--source-profile'])throw new Error('arguments');
-  const result=await postgresScheduleImport(options['--data-dir'],options['--import-id'],options['--source-profile']);
+  const result=await scheduleImport(options['--data-dir'],options['--import-id'],options['--source-profile'],command==='import-sheets-schedule'?'sheets':'postgres');
   if(importing&&result.state==='failed')process.exitCode=1;
   emit(result);
  }

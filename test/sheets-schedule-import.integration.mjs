@@ -1,0 +1,78 @@
+import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process';
+import {createHash,randomUUID} from 'node:crypto';
+import {once} from 'node:events';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import {promisify} from 'node:util';
+import {reviewImportedRows} from './display-import-review.mjs';
+
+test('安装命令将 Sheets 单次响应持久化并经人员审阅发布展示排期',async t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'seamer-sheets-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true,maxRetries:3}));
+ const profile=path.join(dir,'source.json'),tokenFile=path.join(dir,'token'),transport=path.join(dir,'transport.mjs');
+ const cli=fileURLToPath(new URL('../dist/cli.mjs',import.meta.url)),db=path.join(dir,'db');
+ let token=randomUUID(),requests=0,status=200,payload;
+ const server=http.createServer((req,res)=>{
+  requests++;
+  const url=new URL(req.url,'http://localhost');
+  assert.equal(req.method,'GET');assert.equal(req.headers.authorization,'Bearer '+token);
+  assert.equal(url.pathname,'/v4/spreadsheets/schedule_example/values:batchGet');
+  assert.deepEqual(Object.fromEntries(url.searchParams),{ranges:"'節目''表'!A1:C100",majorDimension:'ROWS',
+   valueRenderOption:'UNFORMATTED_VALUE',dateTimeRenderOption:'SERIAL_NUMBER'});
+  res.writeHead(status,status===302?{location:'/unexpected'}:{'Content-Type':'application/json'});res.end(payload);
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
+ // 将固定的 Google 端点映射到本次隔离 HTTP 夹具，生产配置没有端点覆盖入口。
+ fs.writeFileSync(transport,`const send=globalThis.fetch;globalThis.fetch=(url,options)=>{
+  if(url.origin!=='https://sheets.googleapis.com')throw new Error('unexpected_origin');
+  return send(new URL(url.pathname+url.search,'http://127.0.0.1:${server.address().port}'),options);
+ };`);
+ async function run(args,exit=0){
+  const result=await promisify(execFile)(process.execPath,['--import',pathToFileURL(transport).href,cli,...args,'--data-dir',db],
+   {timeout:20000,maxBuffer:24*1024*1024}).then(value=>({...value,code:0}),error=>error);
+  assert.equal(result.code,exit,result.stderr);assert.ok(!(result.stdout+result.stderr).includes(token));
+  return JSON.parse(result.stdout||result.stderr);
+ }
+ const identity=await run(['init-storage']);
+ const source={format:'leafseamer.sheets-display-source/1',source_id:randomUUID(),revision:1,seamer_id:identity.service_id,
+  database_instance_id:identity.database_instance_id,spreadsheet_id:'schedule_example',sheet_name:"節目'表",last_row:100,
+  timezone:'Asia/Tokyo',token_file:tokenFile};
+ fs.writeFileSync(profile,JSON.stringify(source));fs.writeFileSync(tokenFile,token,{mode:0o600});
+ const load=(id=randomUUID(),exit=0,command='import-sheets-schedule')=>run([command,'--import-id',id,'--source-profile',profile],exit);
+ const header=['title','source_record_key','display_time'];
+ const setRows=rows=>{payload=JSON.stringify({spreadsheetId:source.spreadsheet_id,valueRanges:[{
+  range:"'節目''表'!A1:C100",majorDimension:'ROWS',values:[header,...rows]}]});};
+ await run(['migrate-storage','--to-revision','51']);
+ assert.equal((await load(randomUUID(),1)).error,'schedule_import_migration_required');
+ await run(['migrate-storage','--to-revision','52']);
+ setRows([['首场','a','09:30'],['第二场','b']]);
+ const first=await load();assert.equal(first.capture.coherence,'single_response');
+ assert.equal(Buffer.from(first.capture.response_base64,'base64').toString(),payload);
+ assert.equal(first.capture.response_sha256,createHash('sha256').update(payload).digest('hex'));
+ assert.deepEqual(first.capture.rows.map(row=>row.display_time),['09:30',null]);
+ assert.deepEqual(await run(['get-schedule-import','--import-id',first.import_id]),first);
+ setRows([['新版','a','14:00'],['新场','c']]);
+ token=randomUUID();fs.writeFileSync(tokenFile,token);
+ const changed=await load();assert.deepEqual(await load(first.import_id),first);assert.equal(requests,2);
+ setRows([]);const empty=await load();assert.equal(empty.capture.row_count,0);
+ setRows([['第一场','a'],['重复','a']]);const bad=await load(randomUUID(),1);
+ assert.equal(bad.reason,'schedule_capture_duplicate_key_3');assert.equal(bad.snapshot_ref,null);
+ setRows([['日期序列','a',45000]]);assert.equal((await load(randomUUID(),1)).reason,'schedule_capture_row_2');
+ setRows([]);payload=payload.replace('C100','C99');assert.equal((await load(randomUUID(),1)).reason,'schedule_capture_incomplete');
+ const count=requests;status=302;assert.equal((await load(randomUUID(),1)).reason,'schedule_capture_unavailable');
+ assert.equal(requests,count+1);status=200;
+ payload=' '.repeat(8*1024*1024+1);assert.equal((await load(randomUUID(),1)).reason,'schedule_capture_size');
+ assert.deepEqual(await run(['get-schedule-import','--import-id',bad.import_id]),bad);
+ fs.writeFileSync(profile,JSON.stringify({format:'leafseamer.postgres-display-source/1',source_id:source.source_id,
+  seamer_id:identity.service_id,database_instance_id:identity.database_instance_id,revision:2,
+  psql:path.join(dir,'psql'),service_file:path.join(dir,'pg.conf'),service:'schedule'}));
+ assert.equal((await load(randomUUID(),1,'import-postgres-schedule')).error,'schedule_import_source_conflict');
+ fs.writeFileSync(profile,JSON.stringify({...source,source_id:randomUUID()}));setRows([['其他来源','a']]);
+ const foreign=await load();
+ await reviewImportedRows(db,identity,{first,empty,changed,foreign});
+});

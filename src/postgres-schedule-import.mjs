@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import {readImport} from './schedule-import-original.mjs';
 import path from 'node:path';
 import {capturePostgresSchedule,ScheduleCaptureError} from './postgres-schedule-capture.mjs';
+import {captureSheetsSchedule,validSheetSource} from './sheets-schedule-capture.mjs';
 import {canonical} from './runtime/auth-clock-value.mjs';
 import {withScheduleImportStorage} from './storage.mjs';
 import {readLocalFile} from './trusted-pairing-profile.mjs';
@@ -12,20 +13,28 @@ const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0
 const now = () => new Date().toISOString();
 const reject = code => {throw new ScheduleCaptureError(code);};
 
-function profile(file,service) {
+function profile(file,service,provider) {
   let value;
   try { value = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(readLocalFile(file,16384))); }
   catch { reject('schedule_import_profile'); }
-  if (!value || Object.keys(value).sort().join(',') !== 'database_instance_id,format,psql,revision,seamer_id,service,service_file,source_id' ||
-      value.format !== 'leafseamer.postgres-display-source/1' || value.seamer_id !== service.service_id ||
+  const sheets=provider==='sheets';
+  const fields=sheets?'database_instance_id,format,last_row,revision,seamer_id,sheet_name,source_id,spreadsheet_id,timezone,token_file':
+    'database_instance_id,format,psql,revision,seamer_id,service,service_file,source_id';
+  if (!value || Object.keys(value).sort().join(',') !== fields ||
+      value.format !== 'leafseamer.'+provider+'-display-source/1' || value.seamer_id !== service.service_id ||
       value.database_instance_id !== service.database_instance_id || !uuid(value.source_id) ||
-      !Number.isInteger(value.revision) || value.revision < 1 || value.revision > 2147483647 ||
-      ![value.psql,value.service_file].every(p => typeof p === 'string' && path.isAbsolute(p)) ||
+      !Number.isInteger(value.revision) || value.revision < 1 || value.revision > 2147483647) reject('schedule_import_profile');
+  if (sheets) {
+    if (!validSheetSource(value)) reject('schedule_import_profile');
+  } else if (![value.psql,value.service_file].every(p => typeof p === 'string' && path.isAbsolute(p)) ||
       typeof value.service !== 'string' || !/^[A-Za-z0-9_-]{1,63}$(?![\s\S])/.test(value.service)) reject('schedule_import_profile');
   return value;
 }
 
 function describeSource(config,scope,connection_ref) {
+  if(config.format==='leafseamer.sheets-display-source/1')return {format:config.format,scope,id:config.source_id,
+    revision:String(config.revision),connection_ref,spreadsheet_id:config.spreadsheet_id,sheet_name:config.sheet_name,
+    last_row:config.last_row,timezone:config.timezone,record_key:'source_record_key',mapping:'sheets-display/1',mode:'display_only'};
   return {format:'leafseamer.postgres-display-source/1',scope,id:config.source_id,revision:String(config.revision),
     connection_ref,dataset:'leafseamer_export.schedule_display',record_key:'source_record_key',
     mapping:'postgres-display/1',mode:'display_only'};
@@ -42,14 +51,15 @@ function recover(db,directory) {
   }
 }
 
-export async function postgresScheduleImport(directory,id,profileFile=null) {
+export async function scheduleImport(directory,id,profileFile=null,provider='postgres') {
   if (!uuid(id)) reject('arguments');
   return withScheduleImportStorage(directory,async (db,service) => {
+    if(provider==='sheets'&&Number(service.schema_revision)<52)reject('schedule_import_migration_required');
     recover(db,directory);
     const scope = {authority_service_id:service.service_id,database_instance_id:service.database_instance_id};
     const prior = readImport(db,scope,id);
     if (profileFile === null) return prior ?? reject('schedule_import_missing');
-    const source = profile(profileFile,service);
+    const source = profile(profileFile,service,provider);
     const profileDigest = sha(canonical(source));
     const saved = db.prepare('SELECT * FROM schedule_import_source WHERE source_id=? AND revision=?').get(source.source_id,source.revision);
     if (saved && saved.profile_digest !== profileDigest) reject('schedule_import_source_conflict');
@@ -59,10 +69,16 @@ export async function postgresScheduleImport(directory,id,profileFile=null) {
     }
     const latest = db.prepare('SELECT max(revision) FROM schedule_import_source WHERE source_id=?').pluck().get(source.source_id) ?? 0;
     if (source.revision !== (saved ? latest : latest+1)) reject('schedule_import_source_revision');
-    let config;
-    try { config = readLocalFile(source.service_file,65536); }
-    catch { reject('schedule_import_service_file'); }
-    const configDigest = sha(config);
+    if(latest&&!saved){
+      const previous=db.prepare('SELECT public_json FROM schedule_import_source WHERE source_id=? AND revision=?').pluck().get(source.source_id,latest);
+      if(JSON.parse(previous).format!==source.format)reject('schedule_import_source_conflict');
+    }
+    let config,configDigest=profileDigest;
+    if(provider==='postgres'){
+      try { config = readLocalFile(source.service_file,65536); }
+      catch { reject('schedule_import_service_file'); }
+      configDigest=sha(config);
+    }
     if (saved && saved.service_file_digest !== configDigest) reject('schedule_import_source_conflict');
     const staged = path.join(directory,'.schedule-import-'+id+'.conf');
     if (fs.lstatSync(staged,{throwIfNoEntry:false})) reject('schedule_import_staging_conflict');
@@ -76,9 +92,13 @@ export async function postgresScheduleImport(directory,id,profileFile=null) {
     }).immediate();
     let captureText = null, failure = null, handle;
     try {
-      handle = fs.openSync(staged,'wx',0o600);
-      fs.writeFileSync(handle,config);
-      const capture = await capturePostgresSchedule({psql:source.psql,serviceFile:staged,service:source.service});
+      let capture;
+      if(provider==='sheets')capture=await captureSheetsSchedule(source);
+      else{
+        handle = fs.openSync(staged,'wx',0o600);
+        fs.writeFileSync(handle,config);
+        capture = await capturePostgresSchedule({psql:source.psql,serviceFile:staged,service:source.service});
+      }
       captureText = JSON.stringify(capture);
     } catch (error) {
       failure = error instanceof ScheduleCaptureError ? error.message : 'schedule_import_unavailable';
@@ -92,3 +112,4 @@ export async function postgresScheduleImport(directory,id,profileFile=null) {
     return readImport(db,scope,id);
   });
 }
+export const postgresScheduleImport=(directory,id,profileFile=null)=>scheduleImport(directory,id,profileFile,'postgres');

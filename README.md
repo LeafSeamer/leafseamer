@@ -499,6 +499,34 @@ node dist/cli.mjs get-schedule-import --data-dir /var/lib/leafseamer --import-id
 
 审阅成功结果时，核对 `scope`、`source_ref` 和 `snapshot_ref`，从 `capture.rows` 读取展示内容。`started_at` 与 `finished_at` 是主机记录时间。成功的空源有自己的快照引用；采集失败返回非零退出状态和 `state: "failed"`，快照引用为空。使用相同导入号重试可查回原结果。进程中断后，下一次导入或查询会将未完成请求记为 `schedule_import_interrupted` 并清理暂存配置。此入口保存独立快照；选择目标草稿、确认删除、发布和激活仍需分别完成。
 
+### 从 Google Sheets 导入展示排期
+
+显式迁移至 Schema 52 后，可在受保护的 Seamer 主机上运行 `import-sheets-schedule`。在工作表前三列的首行各放一个表头 `source_record_key`、`title`、`display_time`，顺序可调整。记录键须为唯一非空文本。标题和展示时间使用文本单元格，末尾空时间可省略。只有表头的范围表示完整空源，缺表头、重复键和数值日期都会导致本次导入失败。
+
+使用对目标表有读取权限、范围为 `spreadsheets.readonly` 的 OAuth 访问令牌。令牌单独存入仅管理员和服务账号可读的文件，到期后替换文件内容。来源配置示例中的三个身份字段需替换为该来源的 UUID 和本机 `identity-status` 返回的服务、数据库身份。
+
+```json
+{
+  "format": "leafseamer.sheets-display-source/1",
+  "source_id": "<来源 UUID>",
+  "revision": 1,
+  "seamer_id": "<service_id>",
+  "database_instance_id": "<database_instance_id>",
+  "spreadsheet_id": "<表格 ID>",
+  "sheet_name": "排期",
+  "last_row": 500,
+  "timezone": "Asia/Tokyo",
+  "token_file": "/etc/leafseamer/sheets-access-token"
+}
+```
+
+```sh
+leafseamer import-sheets-schedule --data-dir /var/lib/leafseamer --source-profile /etc/leafseamer/sheets-source.json --import-id "$IMPORT_ID"
+leafseamer get-schedule-import --data-dir /var/lib/leafseamer --import-id "$IMPORT_ID"
+```
+
+在维护窗口运行命令，`IMPORT_ID` 使用 UUID v4。一次请求只采集所选工作表的 `A1:C<last_row>`，配置范围就是本来源的完整数据集，末行可取 2 至 10001。调整范围或时区需增加来源修订号。采集固定使用未格式化值，保留声明的时区及源时间文字。结果的 `single_response` 表示这些值来自同一次读取，原响应字节以 Base64 和 SHA-256 保存；令牌通过文件单独轮换。相同导入号返回原结果，失败或中断后开始新采集需新导入号。成功后使用 `snapshot_ref` 进入下述差异审阅与发布流程。（[Google Sheets 读取接口](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets.values/batchGet)）
+
 ### 审阅导入差异并应用到展示草稿
 
 显式迁移到 Schema 50，启用 `public_api.local_schedules` 并启动服务后，人员可在回环 TLS 接口 `POST /auth/local-schedules/v1` 审阅已经入库的快照。请求采用与本机排期相同的 Bearer 令牌和规范 JSON。选定目标 `schedule_id` 及已有定义的 `definition_id`，后续操作始终携带这两个字段。首次应用后，排期与该定义绑定。

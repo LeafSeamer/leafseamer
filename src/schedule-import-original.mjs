@@ -18,7 +18,10 @@ export function readImport(db,scope,id) {
       source.connection_ref !== record.connection_ref || source.id !== record.source_id ||
       source.revision !== String(record.source_revision)) throw new ScheduleCaptureError('schedule_import_integrity');
   const source_ref = {scope,id:source.id,revision:source.revision,digest:record.public_digest};
-  const metadata = {format:'leafseamer.postgres-display-import/1',import_id:id,scope,source_ref,
+  if(!['leafseamer.postgres-display-source/1','leafseamer.sheets-display-source/1'].includes(source.format))
+    throw new ScheduleCaptureError('schedule_import_integrity');
+  const format=source.format==='leafseamer.sheets-display-source/1'?'leafseamer.sheets-display-import/1':'leafseamer.postgres-display-import/1';
+  const metadata = {format,import_id:id,scope,source_ref,
     started_at:record.started_at,finished_at:record.finished_at,clock:'host_wall',capture_sha256:record.capture_digest};
   const snapshot_ref = capture ? {scope,id,revision:'1',digest:'sha256:'+sha(canonical(metadata))} : null;
   return {...metadata,source,snapshot_ref,state:capture ? 'validated' : record.failure ? 'failed' : 'fetching',
