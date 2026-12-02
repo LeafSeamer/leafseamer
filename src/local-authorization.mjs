@@ -14,8 +14,9 @@ const revokeOperation='revokeRunApproval';
 const armOperation='armRun';
 const resumeOperation='resumeRun';
 const scheduleOperations=new Map([['publishSchedule','schedule.publish'],['activateSchedule','schedule.activate']]);
+const displayOperations=new Set(['previewDisplayImport','applyDisplayImport']);
 const supported=new Set(['auth.manage','auth.read','request.create','request.read','definition.read','definition.edit','definition.publish','run.manage','run.read','run.approve','run.approval.revoke','run.arm',
- 'run.resume','schedule.read',...scheduleOperations.values()]);
+ 'run.resume','schedule.read','schedule.edit','schedule.import',...scheduleOperations.values()]);
 const utc=v=>BigInt(Date.parse(v))*1000000n;
 const binding=v=>{const s=v.snapshot;return {issuer_id:s.issuer_id,issuer_epoch:s.issuer_epoch,principal_id:s.principal_id,principal_kind:s.principal_kind,
  session_id:s.session_id,session_revision:s.session_revision,credential_id:s.credential_id,subject_revision:s.subject_revision,policy_revision:s.policy_revision,
@@ -42,11 +43,12 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
  const privateApprovalOperation=operation=>operation===proposalOperation&&Number(service.schema_revision)>=6||operation===approveOperation&&Number(service.schema_revision)>=7||
   operation===revokeOperation&&Number(service.schema_revision)>=8;
  const scheduleEnabled=Number(service.schema_revision)>=36;
+ const displayEnabled=Number(service.schema_revision)>=50;
  const resumeEnabled=Number(service.schema_revision)>=41;
  const privateHumanOperation=operation=>privateApprovalOperation(operation)||operation===armOperation&&Number(service.schema_revision)>=14||
-  scheduleEnabled&&scheduleOperations.has(operation)||resumeEnabled&&operation===resumeOperation;
+  scheduleEnabled&&scheduleOperations.has(operation)||displayEnabled&&displayOperations.has(operation)||resumeEnabled&&operation===resumeOperation;
  const permissionFor=operation=>operation===armOperation?'run.arm':operation===resumeOperation?'run.resume':privateApprovalOperation(operation)?(operation===revokeOperation?'run.approval.revoke':'run.approve'):
-  scheduleOperations.get(operation)??adapter.describe('seamer',operation).extensions['x-permission'];
+  displayOperations.has(operation)?'schedule.edit':scheduleOperations.get(operation)??adapter.describe('seamer',operation).extensions['x-permission'];
  const inside=()=>need(isOpen()&&db.open&&db.inTransaction,'transaction');
  const writer=work=>{need(isOpen()&&db.open&&!db.inTransaction,'closed');return db.transaction(work).immediate();};
  const decode=(text,hash)=>{const v=JSON.parse(text);need(canonical(v)===text&&digest(v)===hash,'integrity');return v;};
@@ -92,8 +94,9 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
  }
  function draftProof({authentication,operation_id,definition_id,context_id,scope:expected}){
   inside();const human=privateHumanOperation(operation_id);
-  need(same(scope,expected)&&(operations.includes(operation_id)||human||scheduleEnabled&&operation_id==='getSchedule'),'scope');
-  const read=operation_id==='getDraft'?'definition.read':operation_id==='getRun'?'run.read':operation_id==='getSchedule'?'schedule.read':null;
+  const displayRead=displayEnabled&&(operation_id==='getDisplayDiff'?'schedule.edit':operation_id==='readUnboundScheduleImport'?'schedule.import':null);
+  need(same(scope,expected)&&(operations.includes(operation_id)||human||displayRead||scheduleEnabled&&operation_id==='getSchedule'),'scope');
+  const read=displayRead|| (operation_id==='getDraft'?'definition.read':operation_id==='getRun'?'run.read':operation_id==='getSchedule'?'schedule.read':null);
   const {found,original}=read&&context_id===null?{found:authorized(authentication,read),original:null}:context(authentication,context_id,operation_id);
   if(operation_id==='publishDefinition')need(found.value.snapshot.principal_kind==='human','human');
   need(found.grant.definition_scope.kind==='all'||definition_id!==null&&found.grant.definition_scope.definition_ids.includes(definition_id),'object');
@@ -129,7 +132,8 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
   const preparations=Number(service.schema_revision)>=42?db.prepare('SELECT count(*) FROM automation_recovery_preparation WHERE context_id=?').pluck().get(contextId):0;
   const bindings=Number(service.schema_revision)>=43?db.prepare('SELECT count(*) FROM automation_recovery_execution_binding WHERE context_id=?').pluck().get(contextId):0;
   const starts=Number(service.schema_revision)>=44?db.prepare('SELECT count(*) FROM automation_recovery_start WHERE context_id=?').pluck().get(contextId):0;
-  return draft+approvals+runs+proposals+runApprovals+revocations+eventApprovals+preflights+arms+schedules+recoveries+preparations+bindings+starts;
+  const display=displayEnabled&&displayOperations.has(operation)?db.prepare('SELECT count(*) FROM schedule_display_request WHERE context_id=?').pluck().get(contextId):0;
+  return draft+approvals+runs+proposals+runApprovals+revocations+eventApprovals+preflights+arms+schedules+recoveries+preparations+bindings+starts+display;
  }
  function assertContextCapacity(proof){
   inside();const row=db.prepare('SELECT body_jcs,digest FROM local_request_context WHERE context_id=?').raw().get(proof.context_id);need(row,'context');
@@ -180,6 +184,7 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
    need(request.expected_revision===null||typeof request.expected_revision==='string'&&/^[1-9][0-9]{0,19}$/.test(request.expected_revision)&&request.expected_revision.length<=20,'request');
    need(Array.isArray(request.permissions)&&request.permissions.length<=supported.size&&new Set(request.permissions).size===request.permissions.length&&request.permissions.every(p=>supported.has(p)),'request');
    need(resumeEnabled||!request.permissions.includes('run.resume'),'request');
+   need(displayEnabled||!request.permissions.some(p=>p==='schedule.edit'||p==='schedule.import'),'request');
    need(request.principal_kind==='human'||!request.permissions.some(p=>['definition.publish','run.approve','run.approval.revoke','run.arm','run.resume',...scheduleOperations.values()].includes(p)),'human');
    const ds=request.definition_scope;need(fields(ds,['kind','definition_ids'])&&['all','selected'].includes(ds.kind)&&Array.isArray(ds.definition_ids)&&ds.definition_ids.length<=256&&new Set(ds.definition_ids).size===ds.definition_ids.length&&ds.definition_ids.every(uuid)&& (ds.kind!=='all'||ds.definition_ids.length===0),'request');
    request=structuredClone(request);request.permissions.sort();request.definition_scope.definition_ids.sort();const requestDigest=digest(request);
@@ -220,7 +225,7 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
    return issueContext(handle,{...options,audience:service.service_id,selection,operations:[resumeOperation]},resumeOperation);
   }}),
   ...(scheduleEnabled&&{createScheduleContext(handle,operation,options){
-   need(scheduleOperations.has(operation)&&fields(options,['ttl_ms','max_unique_requests']),'request');
+   need((scheduleOperations.has(operation)||displayEnabled&&displayOperations.has(operation))&&fields(options,['ttl_ms','max_unique_requests']),'request');
    return issueContext(handle,{...options,audience:service.service_id,selection,operations:[operation]},operation);
   }}),
   identifyRunApprovalActorInTransaction(handle){

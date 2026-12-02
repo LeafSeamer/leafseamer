@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {canonical,digest,same} from './runtime/auth-clock-value.mjs';
 import {freeze} from './automation-expression.mjs';
 import {scheduleClockStore} from './schedule-clock.mjs';
+import {displayDraftStore} from './schedule-display-draft.mjs';
 
 const need=(ok,code)=>{if(!ok)throw Object.assign(new Error('schedule_'+code),{code:'schedule_'+code});};
 const fields=(value,names)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join(',')===names;
@@ -163,6 +164,7 @@ export function scheduleStore({db,service,bootId,isOpen,authority,publications})
   return freeze({admission,step_window:window,window_index});
  }
  return Object.freeze({
+  ...(Number(service.schema_revision)>=50&&displayDraftStore({db,scope,writer,authorize,authority})),
   ...(admissions&&{timeForAdmissionInTransaction(source,sample){return freeze(timeFor(source,sample).time);},
    readActionScheduleInTransaction,
    canStartActionInTransaction(execution,step,sample){

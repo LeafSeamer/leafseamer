@@ -11,7 +11,8 @@ for(let i=0;i<args.length;i+=2){
 }
 const nativeArtifacts=options.get('--native-artifacts'),controllerPackage=options.get('--controller-package');
 const names=['cli.mjs','server.mjs','storage.mjs','storage.sql','storage-v2.sql','storage-v3.sql','binding-approval-store.mjs','peer-binding-receiver.mjs','auth-clock.sql','automation-expression.mjs','automation-compiler.mjs','automation-parameters.mjs','automation-draft.sql','automation-draft-store.mjs','automation-publication.mjs','automation-publication-store.mjs','peer-pairing.sql','peer-pairing.mjs','peer-identity.mjs','local-authorization.mjs','local-authorization.sql','draft-http.mjs','runtime/auth-clock.mjs','runtime/auth-clock-value.mjs','runtime/auth-clock-store.mjs','runtime/native-clock.mjs'];
-names.push('postgres-schedule-capture.mjs','postgres-schedule-import.mjs','storage-v49.sql');
+names.push('postgres-schedule-capture.mjs','postgres-schedule-import.mjs','schedule-import-original.mjs',
+ 'schedule-display-draft.mjs','storage-v49.sql','storage-v50.sql');
 const files=await Promise.all(names.map(async name=>[name,await fs.readFile(path.join(root,'src',name))]));
 files.push(['peer-event-receiver.mjs',await fs.readFile(path.join(root,'src/peer-event-receiver.mjs'))]);
 files.push(['peer-subscription-client.mjs',await fs.readFile(path.join(root,'src/peer-subscription-client.mjs'))]);

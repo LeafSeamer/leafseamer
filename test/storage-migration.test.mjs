@@ -494,24 +494,27 @@ test('Schema 48 恢复完成通知迁移原子增加回执并保留历史',t=>{
  assert.deepEqual(originals(dir).schema_migration.slice(0,-1),history);
  inspect(dir,db=>assert.deepEqual(db.pragma('foreign_key_check'),[]));
 });
-test('Schema 49 排期导入迁移在冲突时回滚，成功后保留原有草稿、绑定和迁移记录',t=>{
- const {dir,identity}=seeded(t);migrateStorage(dir,'48');
+for(const [version,tables] of [[49,['schedule_import_source','schedule_import_request','schedule_import_result']],
+ [50,['schedule_display_diff','schedule_display_draft','schedule_display_request']]]){
+test(`Schema ${version} 排期迁移在冲突时回滚，成功后保留原有草稿、绑定和迁移记录`,t=>{
+ const {dir,identity}=seeded(t);migrateStorage(dir,String(version-1));
  const before=allOriginals(dir),history=originals(dir).schema_migration;
  const triggers=db=>db.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name").raw().all();
  const existing=inspect(dir,triggers);
- inspect(dir,db=>db.exec('CREATE TABLE schedule_import_result(conflict TEXT)'));
- assert.throws(()=>migrateStorage(dir,'49'),{code:'migration_failed'});
+ const collision=tables.at(-1);
+ inspect(dir,db=>db.exec('CREATE TABLE '+collision+'(conflict TEXT)'));
+ assert.throws(()=>migrateStorage(dir,String(version)),{code:'migration_failed'});
  inspect(dir,db=>{
-  assert.equal(db.pragma('user_version',{simple:true}),48);
+  assert.equal(db.pragma('user_version',{simple:true}),version-1);
   assert.deepEqual(triggers(db),existing);
-  db.exec('DROP TABLE schedule_import_result');
+  db.exec('DROP TABLE '+collision);
  });
  assert.deepEqual(allOriginals(dir),before);
  assert.deepEqual(originals(dir).schema_migration,history);
- assert.deepEqual(migrateStorage(dir,'49'),{...identity,schema_revision:'49'});
+ assert.deepEqual(migrateStorage(dir,String(version)),{...identity,schema_revision:String(version)});
  const after=allOriginals(dir);
  for(const [name,rows] of Object.entries(before))assert.deepEqual(after[name],rows,name);
- for(const name of ['schedule_import_source','schedule_import_request','schedule_import_result'])assert.deepEqual(after[name],[]);
+ for(const name of tables)assert.deepEqual(after[name],[]);
  assert.deepEqual(originals(dir).schema_migration.slice(0,-1),history);
  inspect(dir,db=>{
   const afterTriggers=new Map(triggers(db));
@@ -519,6 +522,7 @@ test('Schema 49 排期导入迁移在冲突时回滚，成功后保留原有草�
   assert.deepEqual(db.pragma('foreign_key_check'),[]);
  });
 });
+}
 
 test('schema1直升4末段失败回滚所有中间版本，schema4摘要篡改拒绝打开',t=>{
  const {dir}=seeded(t);inspect(dir,db=>db.exec('CREATE TABLE snapshot_ingest_seal(sentinel TEXT) STRICT'));const before=allOriginals(dir),meta=originals(dir);

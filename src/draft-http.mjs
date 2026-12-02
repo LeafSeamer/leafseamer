@@ -18,6 +18,10 @@ const scheduleRequests=new Map([
  ['create-context',['operation_id','ttl_ms','max_unique_requests']],
  ['publish',['schedule_id','version']],
  ['activate',['schedule_id','activation']],
+ ['preview-display-import',['schedule_id','definition_id','snapshot_ref','expected_revision','context']],
+ ['apply-display-import',['schedule_id','definition_id','diff_ref','expected_revision','selected','confirm_removals','context']],
+ ['get-display-diff',['schedule_id','definition_id','diff_ref']],
+ ['get-display-draft',['schedule_id','definition_id','version']],
  ['get',['schedule_id','version']]
 ]);
 const runApprovalRequests=new Map([
@@ -114,6 +118,8 @@ function failure(error){
  if(code==='run_arm_completion_authorization')return [403,'PERMISSION_DENIED'];
  if(code==='run_preflight_capacity')return [429,'CAPACITY_EXCEEDED'];
  if(code==='schedule_missing')return [404,'NOT_FOUND'];
+ if(code==='schedule_display_size')return [413,'CONTENT_TOO_LARGE'];
+ if(code==='schedule_removal_confirmation')return [422,'REMOVAL_CONFIRMATION_REQUIRED'];
  if(['schedule_version_conflict','schedule_activation_conflict','schedule_request_conflict','schedule_occurrence_identity','schedule_artifact','schedule_version'].includes(code))return [409,'REVISION_CONFLICT'];
  if(['schedule_request','schedule_item','schedule_step','schedule_window','schedule_local_time','schedule_offset','schedule_utc_range'].includes(code))return [422,'INVALID_REQUEST'];
  if(code==='schedule_capacity')return [429,'CAPACITY_EXCEEDED'];
@@ -216,6 +222,10 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    }
    case 'publish':return localSchedules.publish(handle,request.schedule_id,request.version);
    case 'activate':return localSchedules.activate(handle,request.schedule_id,request.activation,scheduleClock);
+   case 'preview-display-import':return localSchedules.previewDisplayImport(handle,request);
+   case 'apply-display-import':return localSchedules.applyDisplayImport(handle,request);
+   case 'get-display-diff':return localSchedules.getDisplayDiff(handle,request);
+   case 'get-display-draft':return localSchedules.getDisplayDraft(handle,request);
    case 'get':return localSchedules.get(handle,request.schedule_id,request.version,
     {readClock:scheduleClock,inspect:runs?.inspectScheduleInTransaction});
    default:fail('local_authorization_request');
@@ -237,7 +247,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
   const length=Number(req.headers['content-length']);
   if(!Number.isSafeInteger(length)||length<1||req.headers['transfer-encoding']!==undefined||
    req.headers['content-encoding']!==undefined||req.headers['content-type']!=='application/json'){empty(res,400);return;}
-  if(length>localRequestLimit){empty(res,413);return;}
+  if(length>(req.url===schedulePath?131072:localRequestLimit)){empty(res,413);return;}
   if(pending>=8||reserved+length>maximumReserved){empty(res,429);return;}
   pending++;reserved+=length;
   try{
@@ -252,7 +262,9 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
      else if(body.operation==='reconnect')fields(body.request,['consumer_id','subscription_id','apply_id','expected_connection_generation']);
      else fail('local_authorization_request');
     }else if(req.url===schedulePath){
+     if(length>localRequestLimit&&body.operation!=='apply-display-import'){empty(res,413);return;}
      const names=scheduleRequests.get(body.operation);if(!names)fail('local_authorization_request');
+     if(body.operation.includes('display-')&&!localSchedules.previewDisplayImport){empty(res,404);return;}
      fields(body.request,names);
     }else if(req.url===eventBindingPath||req.url===runApprovalPath){
      const names=(req.url===eventBindingPath?eventBindingRequests:runApprovalRequests).get(body.operation);

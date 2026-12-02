@@ -1,5 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import fs from 'node:fs';
+import {readImport} from './schedule-import-original.mjs';
 import path from 'node:path';
 import {capturePostgresSchedule,ScheduleCaptureError} from './postgres-schedule-capture.mjs';
 import {canonical} from './runtime/auth-clock-value.mjs';
@@ -28,28 +29,6 @@ function describeSource(config,scope,connection_ref) {
   return {format:'leafseamer.postgres-display-source/1',scope,id:config.source_id,revision:String(config.revision),
     connection_ref,dataset:'leafseamer_export.schedule_display',record_key:'source_record_key',
     mapping:'postgres-display/1',mode:'display_only'};
-}
-
-function readImport(db,scope,id) {
-  const record = db.prepare(`SELECT q.*,s.connection_ref,s.public_json,s.public_digest,r.finished_at,r.failure,r.capture_json,r.capture_digest
-    FROM schedule_import_request q JOIN schedule_import_source s ON s.source_id=q.source_id AND s.revision=q.source_revision
-    LEFT JOIN schedule_import_result r USING(import_id) WHERE q.import_id=?`).get(id);
-  if (!record) return null;
-  let capture = null;
-  if (record.capture_json !== null) {
-    if (sha(record.capture_json) !== record.capture_digest) reject('schedule_import_integrity');
-    capture = JSON.parse(record.capture_json);
-  }
-  const source = JSON.parse(record.public_json);
-  if ('sha256:'+sha(record.public_json) !== record.public_digest || canonical(source.scope) !== canonical(scope) ||
-      source.connection_ref !== record.connection_ref || source.id !== record.source_id ||
-      source.revision !== String(record.source_revision)) reject('schedule_import_integrity');
-  const source_ref = {scope,id:source.id,revision:source.revision,digest:record.public_digest};
-  const metadata = {format:'leafseamer.postgres-display-import/1',import_id:id,scope,source_ref,
-    started_at:record.started_at,finished_at:record.finished_at,clock:'host_wall',capture_sha256:record.capture_digest};
-  const snapshot_ref = capture ? {scope,id,revision:'1',digest:'sha256:'+sha(canonical(metadata))} : null;
-  return {...metadata,source,snapshot_ref,state:capture ? 'validated' : record.failure ? 'failed' : 'fetching',
-    reason:record.failure,capture};
 }
 
 // 此目录为受保护的 Seamer 数据目录。所有者锁确保此时没有活着的维护采集。

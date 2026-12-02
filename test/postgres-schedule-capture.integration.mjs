@@ -12,7 +12,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 const bin = process.env.LEAFSEAMER_TEST_POSTGRES_BIN;
 const cli = fileURLToPath(new URL('../dist/cli.mjs', import.meta.url));
 
-test('安装包从 PostgreSQL 只读采集展示排期，持久保存原件、失败及中断状态', {
+test('安装包从 PostgreSQL 采集展示排期，经 HTTPS 审阅和应用草稿，并保留失败及中断状态', {
   skip: !bin || process.platform !== 'linux', timeout: 90000,
 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'leafseamer-pg-'));
@@ -117,6 +117,15 @@ test('安装包从 PostgreSQL 只读采集展示排期，持久保存原件、�
   assert.deepEqual(runImport(failedId,1),failed);
   assert.deepEqual(getImport(importId),imported);
   assert.ok(!fs.readdirSync(directory).some(name=>name.endsWith('.conf')));
+  installed(['migrate-storage','--to-revision','50']);
+  assert.deepEqual(getImport(importId),imported);
+  sql("INSERT INTO public.fixture_rows VALUES ('a','新版','14:00'),('c','新场',NULL)");
+  update({revision:2});
+  const changedCapture=runImport(randomUUID());
+  update({source_id:randomUUID()});
+  const foreignCapture=runImport(randomUUID());
+  await (await import('./display-import-review.mjs')).reviewImportedRows(directory,identity,{
+    first:imported,empty,changed:changedCapture,foreign:foreignCapture});
   sql("TRUNCATE public.fixture_rows; INSERT INTO public.fixture_rows VALUES (NULL,'无主键',NULL)");
   failure('schedule_capture_row');
   sql("TRUNCATE public.fixture_rows; INSERT INTO public.fixture_rows SELECT i::text,'场次',NULL FROM generate_series(1,10001) i");

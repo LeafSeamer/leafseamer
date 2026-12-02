@@ -499,6 +499,23 @@ node dist/cli.mjs get-schedule-import --data-dir /var/lib/leafseamer --import-id
 
 审阅成功结果时，核对 `scope`、`source_ref` 和 `snapshot_ref`，从 `capture.rows` 读取展示内容。`started_at` 与 `finished_at` 是主机记录时间。成功的空源有自己的快照引用；采集失败返回非零退出状态和 `state: "failed"`，快照引用为空。使用相同导入号重试可查回原结果。进程中断后，下一次导入或查询会将未完成请求记为 `schedule_import_interrupted` 并清理暂存配置。此入口保存独立快照；选择目标草稿、确认删除、发布和激活仍需分别完成。
 
+### 审阅导入差异并应用到展示草稿
+
+显式迁移到 Schema 50，启用 `public_api.local_schedules` 并启动服务后，人员可在回环 TLS 接口 `POST /auth/local-schedules/v1` 审阅已经入库的快照。请求采用与本机排期相同的 Bearer 令牌和规范 JSON。选定目标 `schedule_id` 及已有定义的 `definition_id`，后续操作始终携带这两个字段。首次应用后，排期与该定义绑定。
+
+| 操作 | 除目标身份外的请求字段 | 结果 |
+| --- | --- | --- |
+| `preview-display-import` | `snapshot_ref`、`expected_revision`、`context` | 保存并返回固定差异。在首次创建草稿时使用 `null`，已有草稿使用当前修订号字符串 |
+| `get-display-diff` | `diff_ref` | 读取同一份差异，含按顺序排列的新增、修改、移除项，以及各项的旧值和新值 |
+| `apply-display-import` | `diff_ref`、`expected_revision`、`selected`、`confirm_removals`、`context` | 原子生成下一版展示草稿 |
+| `get-display-draft` | `version` | 返回指定草稿版本，传 `null` 读取最新版本 |
+
+先用 `create-context` 分别申请 `previewDisplayImport` 和 `applyDisplayImport` 的上下文，写请求通过 `context: {context_id, idempotency_key}` 携带对应身份。两项写操作均要求人员、近期认证和目标定义范围内的 `schedule.edit`。预览独立导入还需 `schedule.import` 和全定义范围，因为采集时尚未绑定目标。读取已生成的差异需 `schedule.edit`，读取草稿需 `schedule.read`。
+
+从预览的 `result.ref` 取得 `diff_ref`，审阅 `result.body.changes`。例如，人员仅接受第一项和第三项时提交 `selected: [0, 2]`。序号从零开始，必须递增且无重复。选择移除项还须传 `confirm_removals: true`。完整空源只列出该来源的待移除项，其他来源的行继续保留。草稿已变化时接口返回 409，应重新预览并核对选择。同一请求键和内容可查回原先提交的版本。
+
+每行保留稳定逻辑身份、来源记录键、采用的导入号和原始展示时间。应用差异只更新展示草稿；发布、激活和执行有各自的入口。
+
 ### 本机排期
 
 显式迁移至 Schema 37 后，在受保护回环监听配置中启用 `public_api.local_schedules`，即可通过 `POST /auth/local-schedules/v1` 发布、激活和读取固定偏移的单次排期。请求使用 TLS 1.3、当前 Seamer 的 Bearer 令牌及规范 JSON `{operation, request}`，成功响应为 `{result}`。
