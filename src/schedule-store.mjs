@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {canonical,digest,same} from './runtime/auth-clock-value.mjs';
 import {freeze} from './automation-expression.mjs';
 import {scheduleClockStore} from './schedule-clock.mjs';
-import {displayDraftStore} from './schedule-display-draft.mjs';
+import {displayDraftStore,readDisplayDraft} from './schedule-display-draft.mjs';
 
 const need=(ok,code)=>{if(!ok)throw Object.assign(new Error('schedule_'+code),{code:'schedule_'+code});};
 const fields=(value,names)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join(',')===names;
@@ -16,6 +16,18 @@ const calendarProfile={format:'leafseamer.calendar-fixed-offset/1',calendar:'iso
 const calendarRef=freeze(ref('calendar.fixed-offset','1',digest(calendarProfile)));
 const limit=86400000;
 const windowIndex=item=>item.step_windows.map(({step_id,step_window_digest})=>({step_id,step_window_digest}));
+const planDigest=body=>digest(body.format==='leafseamer.schedule-version/2'?
+ {items:body.items,display_draft_ref:body.display_draft_ref,display_rows_digest:body.display_rows_digest}:body.items);
+
+function displayView(version,draft){
+ const {body}=version;
+ need(draft&&same(body.display_draft_ref,draft.ref)&&body.definition_id===draft.body.definition_id&&
+  body.display_row_count===draft.body.rows.length&&body.display_rows_digest===digest(draft.body.rows),'integrity');
+ const result={scope:body.scope,schedule_id:body.schedule_id,definition_id:body.definition_id,version_ref:version.ref,
+  display_draft_ref:draft.ref,rows:draft.body.rows};
+ need(Buffer.byteLength(canonical({result}))<=16*1024*1024,'display_size');
+ return result;
+}
 
 function original(text,checksum){
  const value=JSON.parse(text);
@@ -48,6 +60,7 @@ function timestamp(ms){
 
 export function scheduleStore({db,service,bootId,isOpen,authority,publications}){
  const scope=freeze({authority_service_id:service.service_id,database_instance_id:service.database_instance_id});
+ const supportsDisplayVersions=Number(service.schema_revision)>=51;
  const admissions=Number(service.schema_revision)>=38?db.prepare('SELECT body_jcs,body_digest FROM schedule_execution_admission WHERE occurrence_id=?').raw():null;
  const clock=Number(service.schema_revision)>=37?scheduleClockStore(db,scope,bootId,admissions&&((id)=>Boolean(admissions.get(id)))):null;
  const insertAdmission=admissions&&db.prepare('INSERT INTO schedule_execution_admission VALUES(?,?,?,?,?,?)');
@@ -64,8 +77,9 @@ export function scheduleStore({db,service,bootId,isOpen,authority,publications})
    db.prepare('SELECT version,body_jcs,body_digest FROM schedule_version WHERE schedule_id=? AND version=?').raw().get(scheduleId,pad(version)));
   if(!row)return null;
   const [column,text,checksum]=row,body=original(text,checksum);
-  need(body.format==='leafseamer.schedule-version/1'&&same(body.scope,scope)&&body.schedule_id===scheduleId&&
-   body.version===String(BigInt(column))&&body.plan_digest===digest(body.items)&&same(body.calendar_profile_ref,calendarRef),'integrity');
+  need((body.format==='leafseamer.schedule-version/1'||supportsDisplayVersions&&body.format==='leafseamer.schedule-version/2')&&
+   same(body.scope,scope)&&body.schedule_id===scheduleId&&body.version===String(BigInt(column))&&
+   body.plan_digest===planDigest(body)&&same(body.calendar_profile_ref,calendarRef),'integrity');
   return {ref:ref(scheduleId,body.version,checksum),body};
  }
  function readActivation(scheduleId,revision=null){
@@ -165,6 +179,18 @@ export function scheduleStore({db,service,bootId,isOpen,authority,publications})
  }
  return Object.freeze({
   ...(Number(service.schema_revision)>=50&&displayDraftStore({db,scope,writer,authorize,authority})),
+  ...(supportsDisplayVersions&&{getDisplayVersion(authentication,scheduleId,version){
+   need(id(scheduleId)&&nullableRevision(version),'request');
+   return writer(()=>{
+    const bound=definition(scheduleId);need(bound,'missing');
+    const proof=authorize(authentication,'getSchedule',bound,null),published=readVersion(scheduleId,version);
+    need(published?.body.display_draft_ref,'missing');
+    const draft=readDisplayDraft(db,scope,scheduleId,published.body.display_draft_ref.revision);
+    const result=displayView(published,draft);
+    need(same(proof,authorize(authentication,'getSchedule',bound,null)),'authorization_changed');
+    return freeze(result);
+   });
+  }}),
   ...(admissions&&{timeForAdmissionInTransaction(source,sample){return freeze(timeFor(source,sample).time);},
    readActionScheduleInTransaction,
    canStartActionInTransaction(execution,step,sample){
@@ -202,6 +228,7 @@ export function scheduleStore({db,service,bootId,isOpen,authority,publications})
     const rows=db.prepare('SELECT DISTINCT schedule_id FROM schedule_activation WHERE schedule_id>? ORDER BY schedule_id COLLATE BINARY LIMIT 8').pluck().all(cursor);
     for(const id of rows){
      const activation=readActivation(id),version=readVersion(id,activation.body.schedule_version_ref.revision);
+     if(!version.body.items.length)continue;
      const sample=readClock();
      clock.advance(activation,version,sample);
      const {definition_id,definition_version,definition_artifact_ref}=version.body;
@@ -224,24 +251,38 @@ export function scheduleStore({db,service,bootId,isOpen,authority,publications})
   }}),
   publish(authentication,scheduleId,value){
    const input=structuredClone(value);
-   need(fields(input,'context,definition_id,definition_version,expected_artifact_ref,expected_version,items')&&revision(input.definition_version)&&
-    nullableRevision(input.expected_version)&&Array.isArray(input.items)&&input.items.length>0&&input.items.length<=256,'request');
+   const withDisplay=supportsDisplayVersions&&Object.hasOwn(input??{},'display_draft_ref');
+   const keys=withDisplay?'context,definition_id,definition_version,display_draft_ref,expected_artifact_ref,expected_version,items':
+    'context,definition_id,definition_version,expected_artifact_ref,expected_version,items';
+   need(fields(input,keys)&&revision(input.definition_version)&&nullableRevision(input.expected_version)&&Array.isArray(input.items)&&
+    (input.items.length>0||withDisplay)&&input.items.length<=256,'request');
    return writer(()=>request(authentication,scheduleId,input,'publishSchedule',input.definition_id,proof=>{
     const prior=readVersion(scheduleId),bound=definition(scheduleId);
     need((prior?.body.version??null)===input.expected_version&&(!bound||bound===input.definition_id),'version_conflict');
     const publication=publications.versionForRunInTransaction(input.definition_id,input.definition_version),artifact=publication.result.artifact_ref;
     need(same(artifact,input.expected_artifact_ref),'artifact');
-    const actions=actionSteps(publication);
-    need(actions.size>0&&actions.size<=256&&actions.size*input.items.length<=2048&&
+    const draft=withDisplay?readDisplayDraft(db,scope,scheduleId):null;
+    if(withDisplay)need(draft&&draft.body.definition_id===input.definition_id&&same(draft.ref,input.display_draft_ref),'version_conflict');
+    else need(!prior?.body.display_draft_ref,'version_conflict');
+    if(draft){
+     const displayIds=new Set(draft.body.rows.map(row=>row.logical_item_id));
+     need(input.items.every(item=>!displayIds.has(item?.item_id)),'item');
+    }
+    const actions=input.items.length?actionSteps(publication):new Map();
+    need((!input.items.length||actions.size>0)&&actions.size<=256&&actions.size*input.items.length<=2048&&
      new Set(input.items.map(item=>item?.item_id)).size===input.items.length,'capacity');
     if(!bound)put(db.prepare('INSERT INTO schedule_identity VALUES(?,?)').run(scheduleId,input.definition_id));
     const items=input.items.map(item=>resolveItem(item,actions,scheduleId)),version=next(prior?.body.version);
-    const body={format:'leafseamer.schedule-version/1',scope,schedule_id:scheduleId,version,definition_id:input.definition_id,
-     definition_version:input.definition_version,definition_artifact_ref:artifact,calendar_profile_ref:calendarRef,items,plan_digest:digest(items),authorization:proof};
+    const body={format:draft?'leafseamer.schedule-version/2':'leafseamer.schedule-version/1',scope,schedule_id:scheduleId,version,definition_id:input.definition_id,
+     definition_version:input.definition_version,definition_artifact_ref:artifact,calendar_profile_ref:calendarRef,items,authorization:proof};
+    if(draft)Object.assign(body,{display_draft_ref:draft.ref,display_row_count:draft.body.rows.length,display_rows_digest:digest(draft.body.rows)});
+    body.plan_digest=planDigest(body);
     const text=canonical(body),checksum=digest(body);
     need(Buffer.byteLength(text)<=1048576,'capacity');
+    const result={body,ref:ref(scheduleId,version,checksum)};
+    if(draft)displayView(result,draft);
     put(db.prepare('INSERT INTO schedule_version VALUES(?,?,?,?,?,?)').run(scheduleId,pad(version),input.definition_id,input.definition_version,text,checksum));
-    return {body,ref:ref(scheduleId,version,checksum)};
+    return result;
    }));
   },
   activate(authentication,scheduleId,value,readClock=null){

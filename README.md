@@ -526,6 +526,11 @@ node dist/cli.mjs get-schedule-import --data-dir /var/lib/leafseamer --import-id
 | `publish` | `{schedule_id, version}`，版本包含 `context`、`expected_version`、`definition_id`、`definition_version`、`expected_artifact_ref` 和 `items`。首次发布的 `expected_version` 为 `null` |
 | `activate` | `{schedule_id, activation}`，激活请求包含 `context`、`expected_revision` 和 `schedule_version_ref`。首次激活的 `expected_revision` 为 `null` |
 | `get` | `{schedule_id, version}`，`version` 为 `null` 时返回最新发布版本，并单列当前激活引用 |
+| `get-display-version` | Schema 51 起，使用 `{schedule_id, version}` 读取指定发布版本的展示行。传 `null` 读取最新发布版本，版本没有展示草稿时返回 404 |
+
+发布展示排期前，先读取并审阅 `get-display-draft` 返回的草稿。在 Schema 51 的 `publish` 请求中，将其完整 `ref` 作为 `version.display_draft_ref`，同时传入当前发布版号 `expected_version`。草稿或发布版号已更新时返回 409。首次发布展示内容后，后续发布均须明确指定展示草稿。同一幂等键重试原请求可查回首次发布的结果。
+
+纯展示排期传 `items: []`。发布版固定展示行的来源、导入号和原始展示时间，可用 `get-display-version` 查回当时的行及草稿引用。单独激活该版本后，可执行场次数仍为零。混合排期将需执行的单次项显式填入 `items`，并使用与展示行不同的逻辑身份。新版本发布后，当前激活版持续有效，直至人员另行激活。
 
 单次项包含稳定的 `item_id`、`one_shot_key`、带毫秒的 `local_start`、显式 `±HH:MM` 偏移，以及每个动作步骤的 `step_id`、`role`、`start_offset_ms` 和 `latest_start_offset_ms`。同项改期沿用原场次身份。发布与激活分别需要人员的 `schedule.publish` 和 `schedule.activate` 权限及近期认证，读取要求 `schedule.read`。排期激活和运行布防是独立操作。
 

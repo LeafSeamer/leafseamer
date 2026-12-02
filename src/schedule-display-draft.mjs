@@ -18,22 +18,23 @@ function encode(value){
  return [text,checksum];
 }
 
-export function displayDraftStore({db,scope,writer,authorize,authority}){
- const reference=(id,revision,digest)=>({scope,id,revision,digest});
- function original(row){
+function original(scope,row){
   if(!row)return null;
   const body=JSON.parse(row.body_jcs);
   need(same(body.scope,scope)&&digest(body)===row.body_digest,'integrity');
-  return {body,ref:reference(body.diff_id??body.schedule_id,body.revision,row.body_digest)};
- }
- function draft(schedule,version=null){
+  return {body,ref:{scope,id:body.diff_id??body.schedule_id,revision:body.revision,digest:row.body_digest}};
+}
+export function readDisplayDraft(db,scope,schedule,version=null){
   const row=version===null?db.prepare('SELECT * FROM schedule_display_draft WHERE schedule_id=? ORDER BY revision DESC LIMIT 1').get(schedule):
    db.prepare('SELECT * FROM schedule_display_draft WHERE schedule_id=? AND revision=?').get(schedule,Number(version));
-  return original(row);
- }
+  return original(scope,row);
+}
+export function displayDraftStore({db,scope,writer,authorize,authority}){
+ const reference=(id,revision,digest)=>({scope,id,revision,digest});
+ const draft=(schedule,version)=>readDisplayDraft(db,scope,schedule,version);
  function diff(ref,schedule,definition){
   need(id(ref?.id),'request');
-  const value=original(db.prepare('SELECT * FROM schedule_display_diff WHERE diff_id=? AND schedule_id=? AND definition_id=?').get(ref.id,schedule,definition));
+  const value=original(scope,db.prepare('SELECT * FROM schedule_display_diff WHERE diff_id=? AND schedule_id=? AND definition_id=?').get(ref.id,schedule,definition));
   need(value&&same(value.ref,ref),'version_conflict');
   return value;
  }

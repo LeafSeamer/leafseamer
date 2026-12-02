@@ -495,13 +495,13 @@ test('Schema 48 恢复完成通知迁移原子增加回执并保留历史',t=>{
  inspect(dir,db=>assert.deepEqual(db.pragma('foreign_key_check'),[]));
 });
 for(const [version,tables] of [[49,['schedule_import_source','schedule_import_request','schedule_import_result']],
- [50,['schedule_display_diff','schedule_display_draft','schedule_display_request']]]){
+ [50,['schedule_display_diff','schedule_display_draft','schedule_display_request']],[51,[]]]){
 test(`Schema ${version} 排期迁移在冲突时回滚，成功后保留原有草稿、绑定和迁移记录`,t=>{
  const {dir,identity}=seeded(t);migrateStorage(dir,String(version-1));
  const before=allOriginals(dir),history=originals(dir).schema_migration;
  const triggers=db=>db.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' ORDER BY name").raw().all();
  const existing=inspect(dir,triggers);
- const collision=tables.at(-1);
+ const collision=tables.at(-1)??'schema_migration_v51';
  inspect(dir,db=>db.exec('CREATE TABLE '+collision+'(conflict TEXT)'));
  assert.throws(()=>migrateStorage(dir,String(version)),{code:'migration_failed'});
  inspect(dir,db=>{
@@ -518,7 +518,10 @@ test(`Schema ${version} 排期迁移在冲突时回滚，成功后保留原有�
  assert.deepEqual(originals(dir).schema_migration.slice(0,-1),history);
  inspect(dir,db=>{
   const afterTriggers=new Map(triggers(db));
-  for(const [name,sql] of existing)assert.equal(afterTriggers.get(name),sql,name);
+  for(const [name,sql] of existing){
+   if(version===51&&name==='schedule_version_parent')assert.match(afterTriggers.get(name),/schedule_display_draft/);
+   else assert.equal(afterTriggers.get(name),sql,name);
+  }
   assert.deepEqual(db.pragma('foreign_key_check'),[]);
  });
 });

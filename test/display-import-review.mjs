@@ -11,16 +11,18 @@ import {openStorage} from '../dist/storage.mjs';
 import {startDraftHttp} from '../dist/draft-http.mjs';
 import {fixture as clockFixture} from './auth-clock-fixture.mjs';
 import {seedLocalPermission} from './local-authorization-fixture.mjs';
-import {source} from './automation-program-fixture.mjs';
+import {publicationMaterial} from './automation-publication-fixture.mjs';
 
 export async function reviewImportedRows(directory,identity,{first,changed,empty,foreign}){
  const issuer={service_id:id(),issuer_id:id(),issuer_epoch:id()},principal=id();
- const permissions=['request.create','definition.edit','schedule.read','schedule.edit','schedule.import'];
+ const permissions=['request.create','definition.edit','definition.publish','schedule.read','schedule.edit','schedule.import','schedule.publish','schedule.activate'];
  seedLocalPermission(directory,identity,issuer,principal,permissions);
- const store=openStorage(directory);
+ const material=publicationMaterial(first.scope);
+ const store=openStorage(directory,{publicationSource:{async resolve(){return structuredClone(material.snapshot);},
+  assertCurrentInTransaction(){return digest(material.snapshot);}}});
  const f=clockFixture(store.authenticationClock.scope,null,{sampleWindowPolicy:'authentication-clock-sample/2'});
  const clock=startAuthenticationClock(f.source,store.authenticationClock,f.provider,{schedule:false});
- let app;
+ let app,expectedView;
  try{
   const session=id(),stamp=ns=>new Date(Number(ns/1000000n)).toISOString(),now=clock.current();
   const handle={issuer_service_id:issuer.service_id,token_binding_digest:digest(id()),snapshot:{...issuer,
@@ -29,7 +31,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
    scope_digest:digest(principal),permissions,state:'active'},recent_authentication:{session_id:session,session_revision:'1',
    not_before:stamp(BigInt(now.lower_ns)-1000000000n),expires_at:stamp(BigInt(now.upper_ns)+60000000000n)}};
   const full='v1.'+id()+'.'+'A'.repeat(43),restricted='v1.'+id()+'.'+'B'.repeat(43);
-  const limited={...handle,snapshot:{...handle.snapshot,permissions:permissions.filter(p=>p!=='schedule.import')}};
+  const limited={...handle,snapshot:{...handle.snapshot,permissions:permissions.filter(p=>!['schedule.import','schedule.publish'].includes(p))}};
   const receiver={async prepare({token}){
    if(token===full)return handle;
    if(token===restricted)return limited;
@@ -37,12 +39,14 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   },currentInTransaction:h=>h};
   const auth=store.bindLocalAuthorization({clock,receiver,issuer});
   const context=auth.createRequestContext(handle,{audience:identity.service_id,selection:contractSelection,
-   operations:['createDefinition'],ttl_ms:60000,max_unique_requests:1});
+   operations:['createDefinition','publishDefinition'],ttl_ms:60000,max_unique_requests:2});
   f.source.advance(1000000n);
   const definition=store.drafts.create(handle,{context:{context_id:context.context_id,idempotency_key:id()},
-   content:{program:source().program,selections:[],policy_ref:{kind:'policy',scope:first.scope,object_id:'policy',revision:'1',digest:digest({})}},
+   content:material.content,
    metadata:{name:'排期导入',description:'',layout:{}}});
   const certs=peerCertificates(), schedule_id=id(), target={schedule_id,definition_id:definition.definition_id};
+  const publication=await store.publications.publish(handle,definition.definition_id,{context:{context_id:context.context_id,idempotency_key:id()},
+   expected_draft_revision:definition.revision,expected_content_digest:definition.content_digest,expected_selection_digest:definition.selection_digest});
   app=await startDraftHttp({cert:certs.leaves[0].cert,key:certs.leaves[0].key,bindingId:id(),service:store.identity,
    bootId:store.serviceBootId,receiver,authorization:auth,drafts:store.drafts,localSchedules:store.schedules});
   async function post(operation,request,status=200,token=full){
@@ -76,6 +80,23 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   await post('apply-display-import',applyInput(initial,null,[2]),422);
   const commit=applyInput(initial,null,[0,1]),v1=await post('apply-display-import',commit);
   assert.equal(v1.ref.revision,'1');
+  const publishContext=await newContext('publishSchedule');
+  const versionInput=(draftRef,expected_version,items=[])=>({schedule_id,version:{definition_id:target.definition_id,
+   definition_version:publication.definition_version,expected_artifact_ref:publication.artifact_ref,items,expected_version,
+   display_draft_ref:draftRef,context:{context_id:publishContext,idempotency_key:id()}}});
+  const release=versionInput(v1.ref,null);
+  await post('publish',release,403,restricted);
+  await post('publish',versionInput({...v1.ref,digest:digest('other')},null),409);
+  const published=await post('publish',release);
+  assert.deepEqual(published.body.items,[]);
+  assert.equal(published.body.display_row_count,2);
+  const getVersion=version=>post('get-display-version',{schedule_id,version});
+  expectedView={scope:first.scope,schedule_id,definition_id:target.definition_id,version_ref:published.ref,display_draft_ref:v1.ref,rows:v1.body.rows};
+  assert.deepEqual(await getVersion(null),expectedView);
+  assert.equal((await post('get',{schedule_id,version:null})).activation,null);
+  await post('activate',{schedule_id,activation:{context:{context_id:await newContext('activateSchedule'),idempotency_key:id()},
+   expected_revision:null,schedule_version_ref:published.ref}});
+  assert.deepEqual((await post('get',{schedule_id,version:null})).occurrences,[]);
   await post('apply-display-import',applyInput(alternate,null,[0]),409);
   const another=await preview(foreign,'1');
   const v2=await post('apply-display-import',applyInput(another,'1',[0]));
@@ -98,11 +119,31 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assert.deepEqual(await post('get-display-draft',{...target,version:'1'}),v1);
   const restore=await preview(first,'4');
   assert.deepEqual(restore.body.changes.map(c=>c.logical_item_id),v1.body.rows.map(r=>r.logical_item_id));
+  assert.deepEqual(await getVersion(null),expectedView);
+  assert.deepEqual(await post('publish',release),published);
+  await post('publish',versionInput(v1.ref,'1'),409);
+  const timed={item_id:'programme',one_shot_key:'edition',local_start:'2026-11-25T19:00:00.000',offset:'+09:00',
+   steps:[{step_id:'first',role:'on_air',start_offset_ms:0,latest_start_offset_ms:1500}]};
+  const omitted=versionInput(v4.ref,'1',[timed]);delete omitted.version.display_draft_ref;
+  await post('publish',omitted,409);
+  await post('publish',versionInput(v4.ref,'1',[{...timed,item_id:v4.body.rows[0].logical_item_id}]),422);
+  const mixed=await post('publish',versionInput(v4.ref,'1',[timed]));
+  assert.equal(mixed.ref.revision,'2');
+  assert.deepEqual(mixed.body.items.map(item=>item.item_id),['programme']);
+  assert.deepEqual((await getVersion(null)).rows,v4.body.rows);
+  assert.deepEqual((await post('get',{schedule_id,version:null})).activation.body.schedule_version_ref,published.ref);
+  assert.deepEqual(await getVersion('1'),expectedView);
  }finally{await app?.close();clock.stop();store.close();}
  const db=new Database(path.join(directory,'seamer.sqlite'),{readonly:true});
  try{
-  for(const table of ['schedule_version','schedule_activation','schedule_occurrence','schedule_execution_admission'])
-   assert.equal(db.prepare('SELECT count(*) FROM '+table).pluck().get(),0,table);
+  for(const [table,count] of Object.entries({schedule_version:2,schedule_activation:1,schedule_occurrence:1,schedule_execution_admission:0}))
+   assert.equal(db.prepare('SELECT count(*) FROM '+table).pluck().get(),count,table);
   assert.equal(db.prepare('SELECT count(*) FROM schedule_display_draft').pluck().get(),4);
  }finally{db.close();}
+ const reopened=openStorage(directory,{draftAuthority:{authorizeInTransaction({scope,operation_id,definition_id,context_id}){
+  assert.equal(operation_id,'getSchedule');assert.equal(definition_id,expectedView.definition_id);
+  return {scope,operation_id,definition_id,context_id,request_epoch:identity.request_epoch};
+ }}});
+ try{assert.deepEqual(reopened.schedules.getDisplayVersion(null,expectedView.schedule_id,'1'),expectedView);}
+ finally{reopened.close();}
 }

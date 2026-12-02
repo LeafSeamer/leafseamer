@@ -22,6 +22,7 @@ const scheduleRequests=new Map([
  ['apply-display-import',['schedule_id','definition_id','diff_ref','expected_revision','selected','confirm_removals','context']],
  ['get-display-diff',['schedule_id','definition_id','diff_ref']],
  ['get-display-draft',['schedule_id','definition_id','version']],
+ ['get-display-version',['schedule_id','version']],
  ['get',['schedule_id','version']]
 ]);
 const runApprovalRequests=new Map([
@@ -226,6 +227,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    case 'apply-display-import':return localSchedules.applyDisplayImport(handle,request);
    case 'get-display-diff':return localSchedules.getDisplayDiff(handle,request);
    case 'get-display-draft':return localSchedules.getDisplayDraft(handle,request);
+   case 'get-display-version':return localSchedules.getDisplayVersion(handle,request.schedule_id,request.version);
    case 'get':return localSchedules.get(handle,request.schedule_id,request.version,
     {readClock:scheduleClock,inspect:runs?.inspectScheduleInTransaction});
    default:fail('local_authorization_request');
@@ -265,6 +267,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
      if(length>localRequestLimit&&body.operation!=='apply-display-import'){empty(res,413);return;}
      const names=scheduleRequests.get(body.operation);if(!names)fail('local_authorization_request');
      if(body.operation.includes('display-')&&!localSchedules.previewDisplayImport){empty(res,404);return;}
+     if(body.operation==='get-display-version'&&!localSchedules.getDisplayVersion){empty(res,404);return;}
      fields(body.request,names);
     }else if(req.url===eventBindingPath||req.url===runApprovalPath){
      const names=(req.url===eventBindingPath?eventBindingRequests:runApprovalRequests).get(body.operation);
