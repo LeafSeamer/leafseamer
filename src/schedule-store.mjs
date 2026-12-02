@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {canonical,digest,same} from './runtime/auth-clock-value.mjs';
 import {freeze} from './automation-expression.mjs';
+import {scheduleDirectory} from './schedule-directory.mjs';
 import {scheduleClockStore} from './schedule-clock.mjs';
 import {displayDraftStore,readDisplayDraft} from './schedule-display-draft.mjs';
 
@@ -178,6 +179,7 @@ export function scheduleStore({db,service,bootId,isOpen,authority,publications})
   return freeze({admission,step_window:window,window_index});
  }
  return Object.freeze({
+  ...(Number(service.schema_revision)>=54&&scheduleDirectory({db,scope,writer,authority})),
   ...(Number(service.schema_revision)>=50&&displayDraftStore({db,scope,writer,authorize,authority,rollbackEnabled:Number(service.schema_revision)>=53})),
   ...(supportsDisplayVersions&&{getDisplayVersion(authentication,scheduleId,version){
    need(id(scheduleId)&&nullableRevision(version),'request');

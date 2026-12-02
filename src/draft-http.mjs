@@ -15,6 +15,7 @@ const sourceSubscriptionPath='/auth/local-source-subscriptions/v1';
 const runApprovalPath='/auth/local-run-approvals/v1';
 const schedulePath='/auth/local-schedules/v1';
 const scheduleRequests=new Map([
+ ['list-schedules',[]],['list-schedule-sources',[]],
  ['create-context',['operation_id','ttl_ms','max_unique_requests']],
  ['publish',['schedule_id','version']],
  ['activate',['schedule_id','activation']],
@@ -95,6 +96,7 @@ function readBody(req,res,length){
 }
 function failure(error){
  const code=error?.code??error?.message;
+ if(code==='directory_query_expired'||code==='directory_query_invalidated')return [409,code.toUpperCase()];
  if(code==='http_token'||code==='peer_identity_inactive'||code==='peer_identity_handle')return [401,'AUTH_REQUIRED'];
  if(['local_authorization_object','definition_missing','draft_request_missing','publication_missing','binding_approval_missing','binding_approval_definition_missing','binding_approval_event_approval_missing','run_missing','run_arm_definition_missing','run_preflight_missing','run_initiator_missing','run_approval_missing'].includes(code))return [404,'NOT_FOUND'];
  if(['local_authorization_denied','local_authorization_missing','local_authorization_context','local_authorization_recent','http_origin','http_csrf','local_authorization_human','publication_human_required','binding_approval_publication_policy','binding_approval_publication_binding_unapproved','binding_approval_event_approval_context'].includes(code))return [403,'PERMISSION_DENIED'];
@@ -220,6 +222,8 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
  }
  function manageSchedule(handle,{operation,request}){
   switch(operation){
+   case 'list-schedules':return localSchedules.listSchedules(handle,request);
+   case 'list-schedule-sources':return localSchedules.listScheduleSources(handle,request);
    case 'create-context':{
     const {operation_id,...options}=request;
     return authorization.createScheduleContext(handle,operation_id,options);
@@ -240,9 +244,10 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
   }
  }
  async function serveLocal(req,res){
-  const replyLocal=(status,value)=>{
+  const replyLocal=(status,value,beforeSend)=>{
    if(closed||res.destroyed||res.headersSent)return;
    const bytes=Buffer.from(canonical(value));
+   beforeSend?.();
    res.writeHead(status,{'Content-Type':'application/json','Content-Length':bytes.length,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',Connection:'close'});
    res.end(bytes);
   };
@@ -276,7 +281,9 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
      if(body.operation.endsWith('-display-rollback')&&!localSchedules.previewDisplayRollback){empty(res,404);return;}
      if(body.operation==='get-display-version'&&!localSchedules.getDisplayVersion){empty(res,404);return;}
      if(body.operation==='get-import-source-status'&&!localSchedules.getImportSourceStatus){empty(res,404);return;}
-     fields(body.request,names);
+     if(['list-schedules','list-schedule-sources'].includes(body.operation)){
+      if(!localSchedules.listSchedules){empty(res,404);return;}
+     }else fields(body.request,names);
     }else if(req.url===eventBindingPath||req.url===runApprovalPath){
      const names=(req.url===eventBindingPath?eventBindingRequests:runApprovalRequests).get(body.operation);
      if(!names)fail('local_authorization_request');
@@ -320,7 +327,9 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
      'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',Connection:'close'});
     res.end(file);return;
    }
-   replyLocal(req.url===runApprovalPath&&['resume','start-recovery-execution'].includes(body.operation)?202:200,{result:value});
+   const confirmPage=req.url===schedulePath&&['list-schedules','list-schedule-sources'].includes(body.operation)?
+    ()=>localSchedules.confirmDirectoryPage(handle,value):undefined;
+   replyLocal(req.url===runApprovalPath&&['resume','start-recovery-execution'].includes(body.operation)?202:200,{result:value},confirmPage);
   }catch(error){
    observe(error);if(typeof error==='number'){empty(res,error);return;}
    const [status,code]=failure(error);replyLocal(status,{error:code});

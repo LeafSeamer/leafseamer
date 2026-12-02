@@ -15,7 +15,7 @@ import {publicationMaterial} from './automation-publication-fixture.mjs';
 
 export async function reviewImportedRows(directory,identity,{first,changed,empty,foreign,interrupted=false}){
  const issuer={service_id:id(),issuer_id:id(),issuer_epoch:id()},principal=id();
- const permissions=['request.create','definition.edit','definition.publish','schedule.read','schedule.edit','schedule.import','schedule.publish','schedule.activate'];
+ const permissions=['request.create','definition.edit','definition.publish','schedule.read','schedule.edit','schedule.import','schedule.source.manage','schedule.publish','schedule.activate'];
  seedLocalPermission(directory,identity,issuer,principal,permissions);
  const material=publicationMaterial(first.scope);
  const store=openStorage(directory,{publicationSource:{async resolve(){return structuredClone(material.snapshot);},
@@ -31,10 +31,13 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
    scope_digest:digest(principal),permissions,state:'active'},recent_authentication:{session_id:session,session_revision:'1',
    not_before:stamp(BigInt(now.lower_ns)-1000000000n),expires_at:stamp(BigInt(now.upper_ns)+60000000000n)}};
   const full='v1.'+id()+'.'+'A'.repeat(43),restricted='v1.'+id()+'.'+'B'.repeat(43);
-  const limited={...handle,snapshot:{...handle.snapshot,permissions:permissions.filter(p=>!['schedule.import','schedule.publish'].includes(p))}};
+  const limited={...handle,snapshot:{...handle.snapshot,permissions:permissions.filter(p=>!['schedule.import','schedule.source.manage','schedule.publish'].includes(p))}};
+  const selectedToken='v1.'+id()+'.'+'C'.repeat(43),selectedPrincipal=id();
+  const selectedHandle={...handle,token_binding_digest:digest(id()),snapshot:{...handle.snapshot,principal_id:selectedPrincipal,session_id:id(),permissions:['schedule.read']}};
   const receiver={async prepare({token}){
    if(token===full)return handle;
    if(token===restricted)return limited;
+   if(token===selectedToken)return selectedHandle;
    throw Object.assign(new Error('http_token'),{code:'http_token'});
   },currentInTransaction:h=>h};
   const auth=store.bindLocalAuthorization({clock,receiver,issuer});
@@ -45,6 +48,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
    content:material.content,
    metadata:{name:'排期导入',description:'',layout:{}}});
   const certs=peerCertificates(), schedule_id=id(), target={schedule_id,definition_id:definition.definition_id};
+  seedLocalPermission(directory,identity,issuer,selectedPrincipal,['schedule.read'],{definition_scope:{kind:'selected',definition_ids:[definition.definition_id]}});
   const publication=await store.publications.publish(handle,definition.definition_id,{context:{context_id:context.context_id,idempotency_key:id()},
    expected_draft_revision:definition.revision,expected_content_digest:definition.content_digest,expected_selection_digest:definition.selection_digest});
   app=await startDraftHttp({cert:certs.leaves[0].cert,key:certs.leaves[0].key,bindingId:id(),service:store.identity,
@@ -91,6 +95,38 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   await post('apply-display-import',applyInput(initial,null,[2]),422);
   const commit=applyInput(initial,null,[0,1]),v1=await post('apply-display-import',commit);
   assert.equal(v1.ref.revision,'1');
+  await post('list-schedule-sources',{},403,restricted);
+  const catalog=await post('list-schedule-sources',{page_size:1});
+  assert.equal(catalog.items.length,1);assert.equal(catalog.items[0].source_ref.id,first.source_ref.id);
+  assert.deepEqual(Object.keys(catalog.items[0]).sort(),['kind','last_import_id','mapping','source_ref','source_timezone']);
+  const moreSources=await post('list-schedule-sources',{cursor:catalog.next_cursor});
+  assert.deepEqual(moreSources.items[0].source_ref,foreign.source_ref);
+  await post('list-schedules',{cursor:catalog.next_cursor},409);
+  const otherContext=auth.createRequestContext(handle,{audience:identity.service_id,selection:contractSelection,
+   operations:['createDefinition'],ttl_ms:60000,max_unique_requests:1});f.source.advance(1000000n);
+  const other=store.drafts.create(handle,{context:{context_id:otherContext.context_id,idempotency_key:id()},content:material.content,
+   metadata:{name:'其他制作组',description:'',layout:{}}});
+  const otherTarget={schedule_id:id(),definition_id:other.definition_id};
+  async function addRows(to,capture,rev,indices){
+   const difference=await post('preview-display-import',{...previewInput(capture.snapshot_ref,rev),...to});
+   return post('apply-display-import',{...applyInput(difference,rev,indices),...to});
+  }
+  const oldOther=await addRows(otherTarget,first,null,[0]);
+  const firstPage=await post('list-schedules',{page_size:1,state:'draft_only'});
+  assert.deepEqual(firstPage.items.map(row=>row.draft_ref),[v1.ref]);
+  const nextPage={cursor:firstPage.next_cursor};
+  await post('list-schedules',{...nextPage,page_size:1},422);
+  await post('list-schedules',nextPage,409,selectedToken);
+  const visible=await post('list-schedules',{},200,selectedToken);
+  assert.deepEqual(visible.items.map(row=>row.schedule_id),[schedule_id]);
+  const newerOther=await addRows(otherTarget,changed,'1',[0]);
+  await addRows({...otherTarget,schedule_id:id()},foreign,null,[0]);
+  const secondPage=await post('list-schedules',nextPage);
+  assert.deepEqual(secondPage.items.map(row=>row.draft_ref),[oldOther.ref]);
+  assert.equal(secondPage.catalog_cut,firstPage.catalog_cut);assert.equal(secondPage.end_of_scan,true);
+  assert.deepEqual(await post('list-schedules',nextPage),secondPage);
+  const newer=await post('list-schedules',{source_id:first.source_ref.id});
+  assert.deepEqual(newer.items.map(row=>row.draft_ref),[v1.ref,newerOther.ref]);
   const publishContext=await newContext('publishSchedule');
   const versionInput=(draftRef,expected_version,items=[])=>({schedule_id,version:{definition_id:target.definition_id,
    definition_version:publication.definition_version,expected_artifact_ref:publication.artifact_ref,items,expected_version,
@@ -143,6 +179,9 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assert.deepEqual(mixed.body.items.map(item=>item.item_id),['programme']);
   assert.deepEqual((await getVersion(null)).rows,v4.body.rows);
   assert.deepEqual((await post('get',{schedule_id,version:null})).activation.body.schedule_version_ref,published.ref);
+  const activeCatalog=await post('list-schedules',{state:'active'},200,selectedToken);
+  assert.equal(activeCatalog.items[0].published_version_ref.digest,mixed.ref.digest);
+  assert.equal(activeCatalog.items[0].activation_ref.digest,(await post('get',{schedule_id,version:null})).activation.ref.digest);
   assert.deepEqual(await getVersion('1'),expectedView);
   const rollbackPreview=await newContext('previewDisplayRollback',restricted),rollbackApply=await newContext('applyDisplayRollback',restricted);
   const rollbackInput=(applied,rev)=>({...target,applied_draft_ref:applied.ref,expected_revision:rev,
@@ -183,7 +222,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
  try{
   for(const [table,count] of Object.entries({schedule_version:2,schedule_activation:1,schedule_occurrence:1,schedule_execution_admission:0}))
    assert.equal(db.prepare('SELECT count(*) FROM '+table).pluck().get(),count,table);
-  assert.equal(db.prepare('SELECT count(*) FROM schedule_display_draft').pluck().get(),7);
+  assert.equal(db.prepare('SELECT count(*) FROM schedule_display_draft').pluck().get(),10);
  }finally{db.close();}
  const reopened=openStorage(directory,{draftAuthority:{authorizeInTransaction({scope,operation_id,definition_id,context_id}){
   assert.equal(operation_id,'getSchedule');assert.equal(definition_id,expectedView.definition_id);

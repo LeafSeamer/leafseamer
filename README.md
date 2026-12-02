@@ -527,6 +527,19 @@ leafseamer get-schedule-import --data-dir /var/lib/leafseamer --import-id "$IMPO
 
 在维护窗口运行命令，`IMPORT_ID` 使用 UUID v4。一次请求只采集所选工作表的 `A1:C<last_row>`，配置范围就是本来源的完整数据集，末行可取 2 至 10001。调整范围或时区需增加来源修订号。采集固定使用未格式化值，保留声明的时区及源时间文字。结果的 `single_response` 表示这些值来自同一次读取，原响应字节以 Base64 和 SHA-256 保存；令牌通过文件单独轮换。相同导入号返回原结果，失败或中断后开始新采集需新导入号。成功后使用 `snapshot_ref` 进入下述差异审阅与发布流程。（[Google Sheets 读取接口](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets.values/batchGet)）
 
+### 查找排期和已登记来源
+
+显式迁移至 Schema 54 并启用本机排期接口后，向回环 TLS 的 `POST /auth/local-schedules/v1` 提交下列请求即可查找对象。迁移会把已有排期和已登记的来源修订纳入目录。
+
+| 操作 | 首请求示例 | 返回内容 |
+| --- | --- | --- |
+| `list-schedules` | `{"operation":"list-schedules","request":{"state":"draft_only","page_size":20}}` | 可见排期的定义身份、草稿、最新发布版、激活记录及当前草稿所用来源的精确引用 |
+| `list-schedule-sources` | `{"operation":"list-schedule-sources","request":{"kind":"sheets"}}` | 来源当前修订、采集类型、映射、已声明的时区和最近登记的导入号 |
+
+排期目录要求 `schedule.read`，只列出当前授权定义范围内的排期。可省略过滤条件，或按 `state` 和 `source_id` 筛选。状态可取 `draft_only`、`published`、`active`、`retired`。当已激活排期又发布新版本时，可分别查看最新发布版及当前激活引用。当前排期显示名采用排期 ID。来源目录要求令牌和全定义范围的本地授权均具备 `schedule.source.manage`，类型可选 `postgres` 或 `sheets`。来源首次登记后即可列出，采集成败可通过 `get-import-source-status` 查询。
+
+首请求可传 `page_size`（默认 50，范围 1 至 100）。若 `end_of_scan` 为 `false`，在同一操作中仅提交 `{"cursor":"<next_cursor>"}` 作为 `request`。后续页固定在首请求的目录版本；即使某页为空，也应以 `end_of_scan` 判断是否读完。游标在 60 秒后到期，服务重启、会话或权限变更后需从首请求重新读取。
+
 ### 在服务在线时定时采集展示排期
 
 在 Schema 52 的 Seamer 主机准备轮询配置。每个 `profile_file` 使用前文的 PostgreSQL 或 Sheets 来源配置绝对路径，`provider` 分别为 `postgres` 和 `sheets`。服务在启动时核对身份并读取配置，调整来源配置后需重启服务。Sheets 访问令牌仍可在运行时轮换。
