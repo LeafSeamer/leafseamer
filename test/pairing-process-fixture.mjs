@@ -143,7 +143,7 @@ async function initialize(input,native=null){
   seamerDirectory=directory;seamerIssuer=issuer;
   if(!native){harness.after(()=>{assert.equal(path.dirname(path.resolve(directory)),path.resolve(os.tmpdir()));fs.rmSync(directory,{recursive:true,force:true,maxRetries:5,retryDelay:50});});initializeStorage(directory);}
   const service=migrateStorage(directory,input.recoveryReconciliation?'47':input.scheduledAdmission?'41':
-   input.executionSource?'32':native||armTarget?'27':firstEnrollment?'19':eventApprovals?'17':runTargets?'12':reconcileIngest?'5':snapshotIngest?'4':bindingRead?'3':'2');
+   input.executionSource?'32':native||armTarget?'27':firstEnrollment?'19':eventApprovals?'17':input.activationSlot?'14':runTargets?'12':reconcileIngest?'5':snapshotIngest?'4':bindingRead?'3':'2');
   if(input.recoveryReconciliation&&!native){
    const db=new Database(path.join(directory,'seamer.sqlite'),{fileMustExist:true});
    try{

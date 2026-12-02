@@ -45,7 +45,7 @@ for(const mode of ['drafts','management','revocation','automatic','delivery-rest
  const certificates=peerCertificates(),a=peer(t),b=peer(t),outsider=boundRuns?peer(t):null,[ac,bc,otherCert]=certificates.leaves;
  const first=await a.call('initialize',{role:'controller',material:ac,ca:certificates.ca,automaticDenials:mode==='automatic',productController:mode==='controller-app',bindingRead:boundRuns,runTargets:boundRuns});
  const issuer={service_id:first.identity.service_id,issuer_id:first.identity.issuer_id,issuer_epoch:first.identity.issuer_epoch};
- const second=await b.call('initialize',{role:'seamer',material:bc,ca:certificates.ca,issuer,principal_id:first.principal_id,allowedOrigins:[first.apiOrigin],bindingRead:boundRuns,runTargets:boundRuns});
+ const second=await b.call('initialize',{role:'seamer',material:bc,ca:certificates.ca,issuer,principal_id:first.principal_id,allowedOrigins:[first.apiOrigin],bindingRead:boundRuns,runTargets:boundRuns,activationSlot:mode==='run-browser'});
  const third=outsider?await outsider.call('initialize',{role:'controller',material:otherCert,ca:certificates.ca}):null;
  assert.notEqual(first.pid,second.pid);assert.notEqual(first.pid,process.pid);assert.notEqual(second.pid,process.pid);
  assert.equal((await fetch(second.publicOrigin+'/health/live')).status,200);assert.equal((await fetch(second.publicOrigin+'/health/ready')).status,503);

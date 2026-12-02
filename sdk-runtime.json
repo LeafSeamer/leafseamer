@@ -1,6 +1,6 @@
 {
   "format": "leafseamer-seamer-sdk/1",
-  "manifest_sha256": "3fe00658d2985408a1f10339991d245f0ee20ec5e6ddb5e7e6672ed82b9cd561",
+  "manifest_sha256": "3a17a04fdcd1b6d9f9817beb333ea57c59f5e0979357b84c1ece364a2852445e",
   "selection": {
     "contract_id": "leafseamer.api.v1.product9",
     "contract_digest": "sha256:cef9830f5f8491dc056015f8bb18e6b0d97262957e344695e93df5af8bf298a5"
