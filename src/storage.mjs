@@ -117,8 +117,9 @@ const migration47Sql=fs.readFileSync(new URL('./storage-v47.sql',import.meta.url
 const migration47Digest='sha256:'+crypto.createHash('sha256').update(migration47Sql).digest('hex');
 const migration48Sql=fs.readFileSync(new URL('./storage-v48.sql',import.meta.url),'utf8');
 const migration48Digest='sha256:'+crypto.createHash('sha256').update(migration48Sql).digest('hex');
-const migrationScripts=[migrationSql,migration3Sql,migration4Sql,migration5Sql,migration6Sql,migration7Sql,migration8Sql,migration9Sql,migration10Sql,migration11Sql,migration12Sql,migration13Sql,migration14Sql,migration15Sql,migration16Sql,migration17Sql,migration18Sql,migration19Sql,migration20Sql,migration21Sql,migration22Sql,migration23Sql,migration24Sql,migration25Sql,migration26Sql,migration27Sql,migration28Sql,migration29Sql,migration30Sql,migration31Sql,migration32Sql,migration33Sql,migration34Sql,migration35Sql,migration36Sql,migration37Sql,migration38Sql,migration39Sql,migration40Sql,migration41Sql,migration42Sql,migration43Sql,migration44Sql,migration45Sql,migration46Sql,migration47Sql,migration48Sql];
-const migrationDigests=[digest,migrationDigest,migration3Digest,migration4Digest,migration5Digest,migration6Digest,migration7Digest,migration8Digest,migration9Digest,migration10Digest,migration11Digest,migration12Digest,migration13Digest,migration14Digest,migration15Digest,migration16Digest,migration17Digest,migration18Digest,migration19Digest,migration20Digest,migration21Digest,migration22Digest,migration23Digest,migration24Digest,migration25Digest,migration26Digest,migration27Digest,migration28Digest,migration29Digest,migration30Digest,migration31Digest,migration32Digest,migration33Digest,migration34Digest,migration35Digest,migration36Digest,migration37Digest,migration38Digest,migration39Digest,migration40Digest,migration41Digest,migration42Digest,migration43Digest,migration44Digest,migration45Digest,migration46Digest,migration47Digest,migration48Digest];
+const migration49Sql=fs.readFileSync(new URL('./storage-v49.sql',import.meta.url),'utf8');
+const migrationScripts=[migrationSql,migration3Sql,migration4Sql,migration5Sql,migration6Sql,migration7Sql,migration8Sql,migration9Sql,migration10Sql,migration11Sql,migration12Sql,migration13Sql,migration14Sql,migration15Sql,migration16Sql,migration17Sql,migration18Sql,migration19Sql,migration20Sql,migration21Sql,migration22Sql,migration23Sql,migration24Sql,migration25Sql,migration26Sql,migration27Sql,migration28Sql,migration29Sql,migration30Sql,migration31Sql,migration32Sql,migration33Sql,migration34Sql,migration35Sql,migration36Sql,migration37Sql,migration38Sql,migration39Sql,migration40Sql,migration41Sql,migration42Sql,migration43Sql,migration44Sql,migration45Sql,migration46Sql,migration47Sql,migration48Sql,migration49Sql];
+const migrationDigests=[digest,migrationDigest,migration3Digest,migration4Digest,migration5Digest,migration6Digest,migration7Digest,migration8Digest,migration9Digest,migration10Digest,migration11Digest,migration12Digest,migration13Digest,migration14Digest,migration15Digest,migration16Digest,migration17Digest,migration18Digest,migration19Digest,migration20Digest,migration21Digest,migration22Digest,migration23Digest,migration24Digest,migration25Digest,migration26Digest,migration27Digest,migration28Digest,migration29Digest,migration30Digest,migration31Digest,migration32Digest,migration33Digest,migration34Digest,migration35Digest,migration36Digest,migration37Digest,migration38Digest,migration39Digest,migration40Digest,migration41Digest,migration42Digest,migration43Digest,migration44Digest,migration45Digest,migration46Digest,migration47Digest,migration48Digest,'sha256:'+crypto.createHash('sha256').update(migration49Sql).digest('hex')];
 const applicationId=0x4c53534d;
 const engine={version:'3.53.4',source:'2026-07-24 19:02:57 bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc'};
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -354,6 +355,19 @@ export function importFirstPairingAuthorization(directory,input){
   const code=typeof error.code==='string'&&/^peer_pairing_[a-z_]+$/.test(error.code)?error.code:
    error.code==='SQLITE_BUSY'?'database_in_use':'first_pairing_import_failed';
   throw new StorageError(code);
+ }finally{db?.close();}
+}
+// 维护命令共享服务所有者锁，避免模拟一次启动或改变活动执行的保护状态。
+export async function withScheduleImportStorage(directory,work){
+ let db;
+ try{
+  db=open(filename(directory),{serviceOwner:true,online:true});
+  const service=validate(db);
+  need(Number(service.schema_revision)>=49,'schedule_import_migration_required');
+  return await work(db,service);
+ }catch(error){
+  if(error.code==='SQLITE_BUSY')throw new StorageError('database_in_use');
+  throw error;
  }finally{db?.close();}
 }
 export function openStorage(directory,{draftAuthority=null,publicationSource=null,publicationPolicy=null,armAdmissionPolicy=null,expectedIdentity=null}={}){

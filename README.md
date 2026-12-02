@@ -472,6 +472,33 @@ node dist/cli.mjs capture-postgres-schedule --psql /usr/bin/psql --service-file 
 
 命令在只读的 `REPEATABLE READ` 事务中按源键排序。数据库语句限时 8 秒，客户端进程限时 10 秒，单次最多 10,000 行，序列化行数组最多 8 MiB。成功时标准输出包含一份 JSON，含 `rows`、`row_count` 和对 `rows` 紧凑 JSON 的 UTF-8 字节计算的 `rows_sha256`。空视图成功返回 `rows: []`。重复键、超限、超时或权限不足时，命令以非零状态退出，错误码写入标准错误，标准输出为空。采集结果用于展示和后续导入审阅；创建草稿、发布及激活排期均需独立操作。
 
+### 保存和审阅导入快照
+
+需要在重启后查回原件时，管理员可以在 Seamer 停止后显式迁移到 Schema 49。以下维护命令使用服务所有者锁。请在 Seamer 的受保护数据目录旁准备来源配置文件，并限制能够修改它、客户端程序和 libpq 配置的人员。先用 `identity-status` 取得本机服务和数据库的 ID，为这组外部数据生成固定的 UUID v4。
+
+```json
+{
+  "format": "leafseamer.postgres-display-source/1",
+  "seamer_id": "本机服务 UUID",
+  "database_instance_id": "本机数据库 UUID",
+  "source_id": "这组展示排期的 UUID",
+  "revision": 1,
+  "psql": "/usr/bin/psql",
+  "service_file": "/etc/leafseamer/pg_service.conf",
+  "service": "schedule_read"
+}
+```
+
+```sh
+node dist/cli.mjs migrate-storage --data-dir /var/lib/leafseamer --to-revision 49
+node dist/cli.mjs import-postgres-schedule --data-dir /var/lib/leafseamer --source-profile /etc/leafseamer/display-source.json --import-id "$IMPORT_UUID"
+node dist/cli.mjs get-schedule-import --data-dir /var/lib/leafseamer --import-id "$IMPORT_UUID"
+```
+
+为每次新采集生成一个 UUID v4 作为 `IMPORT_UUID`。首次采集登记来源配置，读取固定版本的服务文件并用其私有副本连接数据库。外部凭据文件与证书请使用绝对路径。修改来源配置或 libpq 服务文件时将 `revision` 加一，同一来源的历史版本仍可查阅。切换到另一组数据时使用新的 `source_id`。
+
+审阅成功结果时，核对 `scope`、`source_ref` 和 `snapshot_ref`，从 `capture.rows` 读取展示内容。`started_at` 与 `finished_at` 是主机记录时间。成功的空源有自己的快照引用；采集失败返回非零退出状态和 `state: "failed"`，快照引用为空。使用相同导入号重试可查回原结果。进程中断后，下一次导入或查询会将未完成请求记为 `schedule_import_interrupted` 并清理暂存配置。此入口保存独立快照；选择目标草稿、确认删除、发布和激活仍需分别完成。
+
 ### 本机排期
 
 显式迁移至 Schema 37 后，在受保护回环监听配置中启用 `public_api.local_schedules`，即可通过 `POST /auth/local-schedules/v1` 发布、激活和读取固定偏移的单次排期。请求使用 TLS 1.3、当前 Seamer 的 Bearer 令牌及规范 JSON `{operation, request}`，成功响应为 `{result}`。

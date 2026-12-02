@@ -5,6 +5,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {canonical} from './runtime/auth-clock-value.mjs';
 import {importFirstPairingAuthorization,initializeStorage,migrateStorage,openStorage,StorageError} from './storage.mjs';
 import {capturePostgresSchedule,ScheduleCaptureError} from './postgres-schedule-capture.mjs';
+import {postgresScheduleImport} from './postgres-schedule-import.mjs';
 import {startSeamer} from './server.mjs';
 import {completeLocalFirstPairing,openInstalledPublicationPolicy,openPairingClock,readLocalFile,readTrustedPairingProfile} from './trusted-pairing-profile.mjs';
 import {readProtectedIngressProfile} from './protected-ingress-profile.mjs';
@@ -151,15 +152,24 @@ try{
  const ingress=command==='start-protected-ingress'||composeCore;
  const importOptions=['--authorization-file','--controller-certificate','--seamer-certificate'];
  const capture=command==='capture-postgres-schedule';
- if(!['capture-postgres-schedule','init-storage','migrate-storage','identity-status','import-first-pairing','start','contained-core-auth','contained-core-linux','contained-compose-linux','start-protected-ingress'].includes(command)||args.length%2)throw new Error('arguments');
+ const importing=command==='import-postgres-schedule',readingImport=command==='get-schedule-import';
+ if(!importing&&!readingImport&&!['capture-postgres-schedule','init-storage','migrate-storage','identity-status','import-first-pairing','start','contained-core-auth','contained-core-linux','contained-compose-linux','start-protected-ingress'].includes(command)||args.length%2)throw new Error('arguments');
  const allowed=capture?['--psql','--service-file','--service']:['--data-dir',...(composeCore?['--bootstrap-policy','--ingress-profile','--clock-evidence-profile','--pairing-profile','--first-pairing-inbox','--reference-provider','--reference-capture']:containedLinux?['--host','--port','--bootstrap-policy','--clock-evidence-profile','--pairing-profile']:command==='start'||contained?['--host','--port','--pairing-profile',...(contained?supervisorOptions:[])]:ingress?['--ingress-profile']:command==='migrate-storage'?['--to-revision']:command==='import-first-pairing'?importOptions:[])];
+ if(importing||readingImport)allowed.push('--import-id');
+ if(importing)allowed.push('--source-profile');
  for(let i=0;i<args.length;i+=2){if(!allowed.includes(args[i])||Object.hasOwn(options,args[i]))throw new Error('arguments');options[args[i]]=args[i+1];}
  if(capture){
   emit(await capturePostgresSchedule({psql:options['--psql'],serviceFile:options['--service-file'],service:options['--service']}));
   return;
  }
  if(!options['--data-dir']||!path.isAbsolute(options['--data-dir']))throw new Error('arguments');
- if(command==='init-storage')emit({event:'storage_initialized',...initializeStorage(options['--data-dir']),ready:false});
+ if(importing||readingImport){
+  if(importing&&!options['--source-profile'])throw new Error('arguments');
+  const result=await postgresScheduleImport(options['--data-dir'],options['--import-id'],options['--source-profile']);
+  if(importing&&result.state==='failed')process.exitCode=1;
+  emit(result);
+ }
+ else if(command==='init-storage')emit({event:'storage_initialized',...initializeStorage(options['--data-dir']),ready:false});
  else if(command==='migrate-storage')emit({event:'storage_migrated',...migrateStorage(options['--data-dir'],options['--to-revision']),ready:false});
  else if(command==='identity-status'){const storage=openStorage(options['--data-dir']);try{emit({event:'identity_status',...storage.identity,ready:false});}finally{storage.close();}}
  else if(command==='import-first-pairing'){

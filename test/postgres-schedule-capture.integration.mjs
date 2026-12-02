@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
-import {createHash} from 'node:crypto';
+import {spawn,spawnSync} from 'node:child_process';
+import {createHash,randomUUID} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
+import {once} from 'node:events';
+import {setTimeout as delay} from 'node:timers/promises';
 
 const bin = process.env.LEAFSEAMER_TEST_POSTGRES_BIN;
 const cli = fileURLToPath(new URL('../dist/cli.mjs', import.meta.url));
 
-test('PostgreSQL 展示排期采集只交付完整、有唯一主键的只读快照', {
+test('安装包从 PostgreSQL 只读采集展示排期，持久保存原件、失败及中断状态', {
   skip: !bin || process.platform !== 'linux', timeout: 90000,
-}, t => {
+}, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'leafseamer-pg-'));
   const data = path.join(root, 'db'), serviceFile = path.join(root, 'services.conf');
   const psql = path.join(bin, 'psql');
@@ -61,8 +63,60 @@ test('PostgreSQL 展示排期采集只交付完整、有唯一主键的只读快
   assert.deepEqual(first.rows,[{source_record_key:'a',title:'开场\n字幕',display_time:'09:30'},
     {source_record_key:'b',title:'第二场',display_time:null}]);
   assert.deepEqual(success(),first);
+  const directory = path.join(root,'seamer'), profileFile = path.join(root,'profile.json');
+  function installed(args,status=0) {
+    const result = spawnSync(process.execPath,[cli,...args,'--data-dir',directory],{encoding:'utf8',timeout:30000});
+    assert.equal(result.status,status,result.stderr || result.stdout);
+    return JSON.parse(result.stdout || result.stderr);
+  }
+  const identity = installed(['init-storage']);
+  installed(['migrate-storage','--to-revision','48']);
+  const importId = randomUUID();
+  const runImport = (id,status=0) => installed(['import-postgres-schedule','--import-id',id,'--source-profile',profileFile],status);
+  const getImport = id => installed(['get-schedule-import','--import-id',id]);
+  assert.equal(runImport(importId,1).error,'schedule_import_migration_required');
+  const migrated = installed(['migrate-storage','--to-revision','49']);
+  for (const field of ['service_id','database_instance_id','request_epoch']) assert.equal(migrated[field],identity[field]);
+  const source = {format:'leafseamer.postgres-display-source/1',source_id:randomUUID(),revision:1,
+    seamer_id:identity.service_id,database_instance_id:identity.database_instance_id,psql,service_file:serviceFile,service:'schedule'};
+  const update = patch => fs.writeFileSync(profileFile,JSON.stringify({...source,...patch}),{mode:0o600});
+  update({database_instance_id:randomUUID()});
+  assert.equal(runImport(importId,1).error,'schedule_import_profile');
+  update({});
+  const imported = runImport(importId);
+  assert.equal(imported.state,'validated');
+  assert.deepEqual(imported.capture,first);
+  assert.equal(imported.source_ref.id,source.source_id);
+  assert.equal(imported.source_ref.revision,'1');
+  assert.deepEqual(imported.snapshot_ref.scope,imported.scope);
+  assert.equal(imported.snapshot_ref.id,importId);
+  assert.equal(imported.source.mode,'display_only');
+  assert.ok(!JSON.stringify(imported).includes(serviceFile));
+  assert.equal(imported.capture_sha256,createHash('sha256').update(JSON.stringify(first)).digest('hex'));
+  assert.deepEqual(getImport(importId),imported);
   sql("INSERT INTO public.fixture_rows VALUES ('a','重复','10:00')");
   failure('schedule_capture_duplicate_key');
+  assert.deepEqual(runImport(importId),imported);
+  const failedId = randomUUID(), failed = runImport(failedId,1);
+  assert.equal(failed.state,'failed');
+  assert.equal(failed.reason,'schedule_capture_duplicate_key');
+  assert.equal(failed.capture,null);
+  assert.deepEqual(getImport(failedId),failed);
+  update({source_id:randomUUID()});
+  assert.equal(runImport(importId,1).error,'schedule_import_id_conflict');
+  update({});
+  fs.appendFileSync(serviceFile,'\n# next configuration\n');
+  assert.equal(runImport(randomUUID(),1).error,'schedule_import_source_conflict');
+  update({revision:2});
+  sql('TRUNCATE public.fixture_rows');
+  const empty = runImport(randomUUID());
+  assert.equal(empty.state,'validated');
+  assert.deepEqual(empty.capture.rows,[]);
+  update({});
+  assert.equal(runImport(randomUUID(),1).error,'schedule_import_source_revision');
+  assert.deepEqual(runImport(failedId,1),failed);
+  assert.deepEqual(getImport(importId),imported);
+  assert.ok(!fs.readdirSync(directory).some(name=>name.endsWith('.conf')));
   sql("TRUNCATE public.fixture_rows; INSERT INTO public.fixture_rows VALUES (NULL,'无主键',NULL)");
   failure('schedule_capture_row');
   sql("TRUNCATE public.fixture_rows; INSERT INTO public.fixture_rows SELECT i::text,'场次',NULL FROM generate_series(1,10001) i");
@@ -74,6 +128,31 @@ test('PostgreSQL 展示排期采集只交付完整、有唯一主键的只读快
   assert.deepEqual(success().rows,[{source_record_key:'key',title:'on',display_time:'repeatable read'}]);
   sql(`CREATE OR REPLACE VIEW leafseamer_export.schedule_display AS SELECT 'key'::text AS source_record_key,
     '延迟'::text AS title, NULL::text AS display_time FROM pg_sleep(15)`);
+  update({revision:2});
+  const interruptedId = randomUUID();
+  const child = spawn(process.execPath,[cli,'import-postgres-schedule','--data-dir',directory,
+    '--source-profile',profileFile,'--import-id',interruptedId],{stdio:'ignore'});
+  const exited = once(child,'exit');
+  try {
+    let active = false;
+    for (let attempt=0;attempt<80 && !active;attempt++) {
+      await delay(50);
+      active = sql("SELECT count(*) FROM pg_stat_activity WHERE usename='schedule_reader' AND wait_event='PgSleep'").includes(' 1\n');
+    }
+    assert.ok(active,'读取角色已进入数据库查询');
+    assert.equal(getImportWhileBusy().error,'database_in_use');
+  } finally {
+    child.kill('SIGKILL');
+    await exited;
+  }
+  function getImportWhileBusy() {
+    return installed(['get-schedule-import','--import-id',interruptedId],1);
+  }
+  const interrupted = getImport(interruptedId);
+  assert.equal(interrupted.reason,'schedule_import_interrupted');
+  assert.equal(interrupted.snapshot_ref,null);
+  assert.deepEqual(runImport(interruptedId,1),interrupted);
+  assert.ok(!fs.readdirSync(directory).some(name=>name.endsWith('.conf')));
   failure('schedule_capture_unavailable');
   sql('REVOKE SELECT ON leafseamer_export.schedule_display FROM schedule_reader');
   failure('schedule_capture_unavailable');
