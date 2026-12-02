@@ -13,7 +13,7 @@ import {fixture as clockFixture} from './auth-clock-fixture.mjs';
 import {seedLocalPermission} from './local-authorization-fixture.mjs';
 import {publicationMaterial} from './automation-publication-fixture.mjs';
 
-export async function reviewImportedRows(directory,identity,{first,changed,empty,foreign,interrupted=false}){
+export async function reviewImportedRows(directory,identity,{first,changed,empty,foreign,interrupted=false,exerciseCancellation}){
  const issuer={service_id:id(),issuer_id:id(),issuer_epoch:id()},principal=id();
  const permissions=['request.create','definition.edit','definition.publish','schedule.read','schedule.edit','schedule.import','schedule.source.manage','schedule.publish','schedule.activate'];
  seedLocalPermission(directory,identity,issuer,principal,permissions);
@@ -22,7 +22,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assertCurrentInTransaction(){return digest(material.snapshot);}}});
  const f=clockFixture(store.authenticationClock.scope,null,{sampleWindowPolicy:'authentication-clock-sample/2'});
  const clock=startAuthenticationClock(f.source,store.authenticationClock,f.provider,{schedule:false});
- let app,expectedView,restoredDraft;
+ let app,expectedView,restoredDraft,cancelled;
  try{
   const session=id(),stamp=ns=>new Date(Number(ns/1000000n)).toISOString(),now=clock.current();
   const handle={issuer_service_id:issuer.service_id,token_binding_digest:digest(id()),snapshot:{...issuer,
@@ -217,6 +217,33 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assert.deepEqual(await getVersion('1'),expectedView);
   assert.deepEqual((await getVersion(null)).rows,v4.body.rows);
   assert.deepEqual((await post('get',{schedule_id,version:null})).activation.body.schedule_version_ref,published.ref);
+  if(exerciseCancellation)await exerciseCancellation(async (pollFile,waitForProvider)=>{
+   await post('create-context',{operation_id:'cancelScheduleImport',ttl_ms:60000,max_unique_requests:1},403,restricted);
+   const context_id=await newContext('cancelScheduleImport');
+   const context={context_id,idempotency_key:id()};
+   let notify;
+   const finished=new Promise(resolve=>{notify=resolve;});
+   const polling=store.startSchedulePolling(pollFile,event=>{if(event.source_id===query.source_id)notify(event);});
+   try{
+    await waitForProvider();
+    const status=await post('get-import-source-status',query);
+    assert.equal(status.latest.state,'fetching');
+    assert.deepEqual(status.last_validated_snapshot_ref,foreign.snapshot_ref);
+    const request={import_id:status.latest.import_id,source_ref:status.latest.source_ref,context};
+    await post('cancel-import',{...request,import_id:foreign.import_id},409);
+    await post('cancel-import',{...request,source_ref:first.source_ref},409);
+    await post('cancel-import',request,403,restricted);
+    cancelled=await post('cancel-import',request);
+    assert.equal(cancelled.state,'cancelled');
+    assert.equal(cancelled.snapshot_ref,null);
+    assert.equal(cancelled.reason,'schedule_import_cancelled');
+    assert.deepEqual(await post('cancel-import',request),cancelled);
+    await post('cancel-import',{...request,import_id:foreign.import_id},409);
+    const event=await finished;
+    assert.equal(event.import_id,request.import_id);assert.equal(event.state,'cancelled');
+    assert.deepEqual(await post('get-import-source-status',query),{latest:cancelled,last_validated_snapshot_ref:foreign.snapshot_ref});
+   }finally{await polling.close();}
+  });
  }finally{await app?.close();clock.stop();store.close();}
  const db=new Database(path.join(directory,'seamer.sqlite'),{readonly:true});
  try{
@@ -233,4 +260,5 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assert.deepEqual(reopened.schedules.getDisplayDraft(null,{schedule_id:expectedView.schedule_id,definition_id:expectedView.definition_id,version:null}),restoredDraft);
  }
  finally{reopened.close();}
+ return cancelled;
 }

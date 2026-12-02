@@ -562,6 +562,14 @@ leafseamer start --data-dir /var/lib/leafseamer --schedule-poll-profile /etc/lea
 
 配对服务启用本机排期接口后，可调用 `POST /auth/local-schedules/v1`，发送 `{"operation":"get-import-source-status","request":{"source_id":"<来源 UUID>"}}`。该查询要求全定义范围的 `schedule.import` 权限。返回的 `latest` 描述最近一次已登记请求，`last_validated_snapshot_ref` 指向最近一次成功快照，可用于差异预览。来源尚无已登记请求时返回 404。配置读取等发生在请求登记前的故障可从进程事件查到。
 
+显式迁移至 Schema 55 后，具有全定义范围 `schedule.import` 权限且已近期认证的人员可取消一次正在轮询的采集。先向同一接口发送 `create-context`，指定 `operation_id` 为 `cancelScheduleImport`，再从状态查询的 `latest` 复制本次 `import_id` 和完整 `source_ref`，发送以下请求。
+
+```json
+{"operation":"cancel-import","request":{"import_id":"<本次采集 UUID>","source_ref":{"scope":{"authority_service_id":"<服务 UUID>","database_instance_id":"<库 UUID>"},"id":"<来源 UUID>","revision":"1","digest":"<来源摘要>"},"context":{"context_id":"<上下文 UUID>","idempotency_key":"<本次请求键>"}}}
+```
+
+取消成功后，本次结果为 `cancelled`，可在服务重启后查询。服务中止本地采集请求，保留最近一次成功快照，并按原间隔继续轮询。使用相同请求键重试可取回已记录结果。若采集已结束，新的取消请求返回 HTTP 409。
+
 ### 审阅导入差异并应用到展示草稿
 
 显式迁移到 Schema 50，启用 `public_api.local_schedules` 并启动服务后，人员可在回环 TLS 接口 `POST /auth/local-schedules/v1` 审阅已经入库的快照。请求采用与本机排期相同的 Bearer 令牌和规范 JSON。选定目标 `schedule_id` 及已有定义的 `definition_id`，后续操作始终携带这两个字段。首次应用后，排期与该定义绑定。

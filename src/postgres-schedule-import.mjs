@@ -41,6 +41,11 @@ function describeSource(config,scope,connection_ref) {
 
 // 此目录为受保护的 Seamer 数据目录。所有者锁确保此时没有活着的维护采集。
 export function recoverScheduleImports(db,directory) {
+  const cancelled=db.prepare("SELECT 1 FROM schedule_import_result WHERE import_id=? AND failure='schedule_import_cancelled'");
+  for(const file of fs.readdirSync(directory)){
+    const match=/^\.schedule-import-([0-9a-f-]+)\.conf$/.exec(file);
+    if(match&&uuid(match[1])&&cancelled.get(match[1]))fs.unlinkSync(path.join(directory,file));
+  }
   const abandoned = db.prepare(`SELECT import_id FROM schedule_import_request q
     WHERE NOT EXISTS(SELECT 1 FROM schedule_import_result r WHERE r.import_id=q.import_id)`).pluck().all();
   for (const id of abandoned) {
@@ -99,11 +104,11 @@ export async function captureScheduleImport(db,service,directory,id,source,optio
     let captureText = null, failure = null, handle;
     try {
       let capture;
-      if(provider==='sheets')capture=await captureSheetsSchedule(source);
+      if(provider==='sheets')capture=await captureSheetsSchedule(source,options?.signal);
       else{
         handle = fs.openSync(staged,'wx',0o600);
         fs.writeFileSync(handle,config);
-        capture = await capturePostgresSchedule({psql:source.psql,serviceFile:staged,service:source.service});
+        capture = await capturePostgresSchedule({psql:source.psql,serviceFile:staged,service:source.service,signal:options?.signal});
       }
       captureText = JSON.stringify(capture);
     } catch (error) {
@@ -112,6 +117,11 @@ export async function captureScheduleImport(db,service,directory,id,source,optio
       if (handle !== undefined) {
         try { fs.closeSync(handle); } finally { fs.rmSync(staged,{force:true}); }
       }
+    }
+    if(options?.signal?.aborted){
+      const result=readImport(db,scope,id,options);
+      if(result?.state!=='cancelled')reject('schedule_import_integrity');
+      return result;
     }
     db.prepare('INSERT INTO schedule_import_result VALUES(?,?,?,?,?)')
       .run(id,now(),failure,captureText,captureText === null ? null : sha(captureText));

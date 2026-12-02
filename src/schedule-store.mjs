@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {canonical,digest,same} from './runtime/auth-clock-value.mjs';
 import {freeze} from './automation-expression.mjs';
+import {readImport} from './schedule-import-original.mjs';
 import {scheduleDirectory} from './schedule-directory.mjs';
 import {scheduleClockStore} from './schedule-clock.mjs';
 import {displayDraftStore,readDisplayDraft} from './schedule-display-draft.mjs';
@@ -59,7 +60,7 @@ function timestamp(ms){
  return value;
 }
 
-export function scheduleStore({db,service,bootId,isOpen,authority,publications}){
+export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,publications}){
  const scope=freeze({authority_service_id:service.service_id,database_instance_id:service.database_instance_id});
  const supportsDisplayVersions=Number(service.schema_revision)>=51;
  const admissions=Number(service.schema_revision)>=38?db.prepare('SELECT body_jcs,body_digest FROM schedule_execution_admission WHERE occurrence_id=?').raw():null;
@@ -179,6 +180,31 @@ export function scheduleStore({db,service,bootId,isOpen,authority,publications})
   return freeze({admission,step_window:window,window_index});
  }
  return Object.freeze({
+  ...(Number(service.schema_revision)>=55&&{cancelImport(authentication,input){
+   need(fields(input,'context,import_id,source_ref')&&id(input.import_id)&&fields(input.context,'context_id,idempotency_key')&&
+    id(input.context.context_id)&&id(input.context.idempotency_key)&&fields(input.source_ref,'digest,id,revision,scope'),'request');
+   const {import_id,source_ref,context:{context_id,idempotency_key}}=input;
+   let controller;
+   const result=writer(()=>{
+    const operation='cancelScheduleImport',proof=authorize(authentication,operation,null,context_id);
+    const key=digest({scope,request_epoch:proof.request_epoch,actor:proof.actor,operation,idempotency_key});
+    const requestDigest=digest({import_id,source_ref});
+    const prior=db.prepare('SELECT import_id,request_digest FROM schedule_import_cancellation WHERE request_key=?').get(key);
+    if(prior)need(prior.import_id===import_id&&prior.request_digest===requestDigest,'request_conflict');
+    const current=readImport(db,scope,import_id,{includeCapture:false});
+    need(current,'missing');need(same(current.source_ref,source_ref),'request_conflict');
+    if(prior){need(current.state==='cancelled','integrity');return current;}
+    need(current.state==='fetching'&&activeImports.has(import_id),'import_terminal');
+    authority.assertRunCapacityInTransaction(proof);
+    put(db.prepare('INSERT INTO schedule_import_result VALUES(?,?,?,NULL,NULL)').run(import_id,new Date().toISOString(),'schedule_import_cancelled'));
+    put(db.prepare('INSERT INTO schedule_import_cancellation VALUES(?,?,?,?,?)').run(key,import_id,context_id,requestDigest,canonical(proof)));
+    need(same(proof,authorize(authentication,operation,null,context_id)),'authorization_changed');
+    controller=activeImports.get(import_id);
+    return readImport(db,scope,import_id,{includeCapture:false});
+   });
+   controller?.abort();
+   return result;
+  }}),
   ...(Number(service.schema_revision)>=54&&scheduleDirectory({db,scope,writer,authority})),
   ...(Number(service.schema_revision)>=50&&displayDraftStore({db,scope,writer,authorize,authority,rollbackEnabled:Number(service.schema_revision)>=53})),
   ...(supportsDisplayVersions&&{getDisplayVersion(authentication,scheduleId,version){

@@ -118,7 +118,7 @@ test('安装包从 PostgreSQL 采集展示排期，经 HTTPS 审阅和应用草�
   assert.deepEqual(runImport(failedId,1),failed);
   assert.deepEqual(getImport(importId),imported);
   assert.ok(!fs.readdirSync(directory).some(name=>name.endsWith('.conf')));
-  installed(['migrate-storage','--to-revision','54']);
+  installed(['migrate-storage','--to-revision','55']);
   assert.deepEqual(getImport(importId),imported);
   sql("INSERT INTO public.fixture_rows VALUES ('a','新版','14:00'),('c','新场',NULL)");
   update({revision:2});
@@ -141,8 +141,20 @@ test('安装包从 PostgreSQL 采集展示排期，经 HTTPS 审阅和应用草�
   }finally{polling.kill();await stopped;}
   const foreignCapture=getImport(importedByService.import_id);
   assert.deepEqual(foreignCapture.snapshot_ref,importedByService.snapshot_ref);
-  await (await import('./display-import-review.mjs')).reviewImportedRows(directory,identity,{
-    first:imported,empty,changed:changedCapture,foreign:foreignCapture});
+  const cancelled=await (await import('./display-import-review.mjs')).reviewImportedRows(directory,identity,{
+    first:imported,empty,changed:changedCapture,foreign:foreignCapture,async exerciseCancellation(check){
+      sql("CREATE OR REPLACE VIEW leafseamer_export.schedule_display AS SELECT r.* FROM public.fixture_rows r CROSS JOIN pg_sleep(7)");
+      try{
+        await check(pollFile,async ()=>{
+          for(let i=0;i<60;i++){
+            await delay(50);
+            if(sql("SELECT count(*) FROM pg_stat_activity WHERE usename='schedule_reader' AND wait_event='PgSleep'").includes(' 1\n'))return;
+          }
+          assert.fail('未观察到 PostgreSQL 采集');
+        });
+      }finally{sql("CREATE OR REPLACE VIEW leafseamer_export.schedule_display AS SELECT * FROM public.fixture_rows");}
+    }});
+  assert.deepEqual(getImport(cancelled.import_id),{...cancelled,capture:null});
   sql("TRUNCATE public.fixture_rows; INSERT INTO public.fixture_rows VALUES (NULL,'无主键',NULL)");
   failure('schedule_capture_row');
   sql("TRUNCATE public.fixture_rows; INSERT INTO public.fixture_rows SELECT i::text,'场次',NULL FROM generate_series(1,10001) i");

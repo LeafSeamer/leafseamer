@@ -19,7 +19,7 @@ function describe(scope,record) {
   const metadata = {format,import_id:id,scope,source_ref,
     started_at:record.started_at,finished_at:record.finished_at,clock:'host_wall',capture_sha256:record.capture_digest};
   const snapshot_ref = record.capture_digest ? {scope,id,revision:'1',digest:'sha256:'+sha(canonical(metadata))} : null;
-  return {...metadata,source,snapshot_ref,state:snapshot_ref ? 'validated' : record.failure ? 'failed' : 'fetching',reason:record.failure};
+  return {...metadata,source,snapshot_ref,state:snapshot_ref ? 'validated' : record.failure==='schedule_import_cancelled' ? 'cancelled' : record.failure ? 'failed' : 'fetching',reason:record.failure};
 }
 export function readImport(db,scope,id,{includeCapture=true}={}) {
   const record=db.prepare('SELECT '+columns+(includeCapture?',r.capture_json ':' ')+joined+' WHERE q.import_id=?').get(id);

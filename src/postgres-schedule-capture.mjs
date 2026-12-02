@@ -19,7 +19,7 @@ const query = `SELECT CASE WHEN
 
 export class ScheduleCaptureError extends Error {}
 
-export async function capturePostgresSchedule({psql, serviceFile, service}) {
+export async function capturePostgresSchedule({psql, serviceFile, service, signal}) {
   if (![psql, serviceFile].every(value => typeof value === 'string' && path.isAbsolute(value)) ||
       typeof service !== 'string' || !/^[A-Za-z0-9_-]{1,63}$/.test(service)) {
     throw new ScheduleCaptureError('arguments');
@@ -37,7 +37,7 @@ export async function capturePostgresSchedule({psql, serviceFile, service}) {
     '-c', `SELECT '${endMarker}'`];
   let stdout;
   try {
-    ({stdout} = await execute(psql, args, {env, encoding: 'buffer', timeout: 10000,
+    ({stdout} = await execute(psql, args, {env, signal, encoding: 'buffer', timeout: 10000,
       killSignal: 'SIGKILL', maxBuffer: maxBytes + endMarker.length + 2, windowsHide: true}));
   } catch (error) {
     throw new ScheduleCaptureError(error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'

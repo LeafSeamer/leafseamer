@@ -25,7 +25,7 @@ test('安装命令将 Sheets 单次响应持久化并经人员审阅发布展示
   assert.equal(url.pathname,'/v4/spreadsheets/schedule_example/values:batchGet');
   assert.deepEqual(Object.fromEntries(url.searchParams),{ranges:"'節目''表'!A1:C100",majorDimension:'ROWS',
    valueRenderOption:'UNFORMATTED_VALUE',dateTimeRenderOption:'SERIAL_NUMBER'});
-  if(holdRequest){holdRequest();return;}
+  if(holdRequest){holdRequest(res);return;}
   res.writeHead(status,status===302?{location:'/unexpected'}:{'Content-Type':'application/json'});res.end(payload);
  });
  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
@@ -51,7 +51,7 @@ test('安装命令将 Sheets 单次响应持久化并经人员审阅发布展示
   range:"'節目''表'!A1:C100",majorDimension:'ROWS',values:[header,...rows]}]});};
  await run(['migrate-storage','--to-revision','51']);
  assert.equal((await load(randomUUID(),1)).error,'schedule_import_migration_required');
- await run(['migrate-storage','--to-revision','54']);
+ await run(['migrate-storage','--to-revision','55']);
  setRows([['首场','a','09:30'],['第二场','b']]);
  const first=await load();assert.equal(first.capture.coherence,'single_response');
  assert.equal(Buffer.from(first.capture.response_base64,'base64').toString(),payload);
@@ -106,5 +106,21 @@ test('安装命令将 Sheets 单次响应持久化并经人员审阅发布展示
   await Promise.race([interrupted,exited.then(()=>{throw new Error('采集开始前进程已退出');})]);
  }finally{restarted.kill('SIGKILL');await exited;}
  // 此处直接打开服务存储，验证普通服务启动恢复中断请求。
- await reviewImportedRows(db,identity,{first,empty,changed,foreign,interrupted:true});
+ const cancelled=await reviewImportedRows(db,identity,{first,empty,changed,foreign,interrupted:true,
+  async exerciseCancellation(check){
+   const send=globalThis.fetch;
+   const connected=Promise.withResolvers(),disconnected=Promise.withResolvers();
+   holdRequest=res=>{res.once('close',()=>disconnected.resolve());connected.resolve();};
+   globalThis.fetch=(url,options)=>{
+    assert.equal(url.origin,'https://sheets.googleapis.com');
+    return send(new URL(url.pathname+url.search,'http://127.0.0.1:'+server.address().port),options);
+   };
+   const signal=AbortSignal.timeout(5000);
+   const deadline=new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+   try{
+    await check(pollFile,()=>Promise.race([connected.promise,deadline]));
+    await Promise.race([disconnected.promise,deadline]);
+   }finally{globalThis.fetch=send;holdRequest=null;}
+  }});
+ assert.deepEqual(await run(['get-schedule-import','--import-id',cancelled.import_id]),{...cancelled,capture:null});
 });

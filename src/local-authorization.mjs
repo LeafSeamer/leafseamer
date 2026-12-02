@@ -43,12 +43,13 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
   operation===revokeOperation&&Number(service.schema_revision)>=8;
  const scheduleEnabled=Number(service.schema_revision)>=36;
  const displayEnabled=Number(service.schema_revision)>=50;
+ const isCancel=operation=>Number(service.schema_revision)>=55&&operation==='cancelScheduleImport';
  const displayOperations=new Set(['previewDisplayImport','applyDisplayImport']);
  if(Number(service.schema_revision)>=53){displayOperations.add('previewDisplayRollback');displayOperations.add('applyDisplayRollback');}
  const resumeEnabled=Number(service.schema_revision)>=41;
- const privateHumanOperation=operation=>privateApprovalOperation(operation)||operation===armOperation&&Number(service.schema_revision)>=14||
+ const privateHumanOperation=operation=>isCancel(operation)||privateApprovalOperation(operation)||operation===armOperation&&Number(service.schema_revision)>=14||
   scheduleEnabled&&scheduleOperations.has(operation)||displayEnabled&&displayOperations.has(operation)||resumeEnabled&&operation===resumeOperation;
- const permissionFor=operation=>operation===armOperation?'run.arm':operation===resumeOperation?'run.resume':privateApprovalOperation(operation)?(operation===revokeOperation?'run.approval.revoke':'run.approve'):
+ const permissionFor=operation=>isCancel(operation)?'schedule.import':operation===armOperation?'run.arm':operation===resumeOperation?'run.resume':privateApprovalOperation(operation)?(operation===revokeOperation?'run.approval.revoke':'run.approve'):
   displayOperations.has(operation)?'schedule.edit':scheduleOperations.get(operation)??adapter.describe('seamer',operation).extensions['x-permission'];
  const inside=()=>need(isOpen()&&db.open&&db.inTransaction,'transaction');
  const writer=work=>{need(isOpen()&&db.open&&!db.inTransaction,'closed');return db.transaction(work).immediate();};
@@ -134,7 +135,8 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
   const bindings=Number(service.schema_revision)>=43?db.prepare('SELECT count(*) FROM automation_recovery_execution_binding WHERE context_id=?').pluck().get(contextId):0;
   const starts=Number(service.schema_revision)>=44?db.prepare('SELECT count(*) FROM automation_recovery_start WHERE context_id=?').pluck().get(contextId):0;
   const display=displayEnabled&&displayOperations.has(operation)?db.prepare('SELECT count(*) FROM schedule_display_request WHERE context_id=?').pluck().get(contextId):0;
-  return draft+approvals+runs+proposals+runApprovals+revocations+eventApprovals+preflights+arms+schedules+recoveries+preparations+bindings+starts+display;
+  const cancellations=isCancel(operation)?db.prepare('SELECT count(*) FROM schedule_import_cancellation WHERE context_id=?').pluck().get(contextId):0;
+  return cancellations+draft+approvals+runs+proposals+runApprovals+revocations+eventApprovals+preflights+arms+schedules+recoveries+preparations+bindings+starts+display;
  }
  function assertContextCapacity(proof){
   inside();const row=db.prepare('SELECT body_jcs,digest FROM local_request_context WHERE context_id=?').raw().get(proof.context_id);need(row,'context');
@@ -227,7 +229,7 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
    return issueContext(handle,{...options,audience:service.service_id,selection,operations:[resumeOperation]},resumeOperation);
   }}),
   ...(scheduleEnabled&&{createScheduleContext(handle,operation,options){
-   need((scheduleOperations.has(operation)||displayEnabled&&displayOperations.has(operation))&&fields(options,['ttl_ms','max_unique_requests']),'request');
+   need((isCancel(operation)||scheduleOperations.has(operation)||displayEnabled&&displayOperations.has(operation))&&fields(options,['ttl_ms','max_unique_requests']),'request');
    return issueContext(handle,{...options,audience:service.service_id,selection,operations:[operation]},operation);
   }}),
   identifyRunApprovalActorInTransaction(handle){

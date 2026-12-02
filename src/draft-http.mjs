@@ -15,6 +15,7 @@ const sourceSubscriptionPath='/auth/local-source-subscriptions/v1';
 const runApprovalPath='/auth/local-run-approvals/v1';
 const schedulePath='/auth/local-schedules/v1';
 const scheduleRequests=new Map([
+ ['cancel-import',['import_id','source_ref','context']],
  ['list-schedules',[]],['list-schedule-sources',[]],
  ['create-context',['operation_id','ttl_ms','max_unique_requests']],
  ['publish',['schedule_id','version']],
@@ -126,6 +127,7 @@ function failure(error){
  if(code==='schedule_missing')return [404,'NOT_FOUND'];
  if(code==='schedule_display_size')return [413,'CONTENT_TOO_LARGE'];
  if(code==='schedule_removal_confirmation')return [422,'REMOVAL_CONFIRMATION_REQUIRED'];
+ if(code==='schedule_import_terminal')return [409,'IMPORT_ALREADY_TERMINAL'];
  if(['schedule_version_conflict','schedule_activation_conflict','schedule_request_conflict','schedule_occurrence_identity','schedule_artifact','schedule_version'].includes(code))return [409,'REVISION_CONFLICT'];
  if(['schedule_request','schedule_item','schedule_step','schedule_window','schedule_local_time','schedule_offset','schedule_utc_range'].includes(code))return [422,'INVALID_REQUEST'];
  if(code==='schedule_capacity')return [429,'CAPACITY_EXCEEDED'];
@@ -222,6 +224,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
  }
  function manageSchedule(handle,{operation,request}){
   switch(operation){
+   case 'cancel-import':return localSchedules.cancelImport(handle,request);
    case 'list-schedules':return localSchedules.listSchedules(handle,request);
    case 'list-schedule-sources':return localSchedules.listScheduleSources(handle,request);
    case 'create-context':{
@@ -279,6 +282,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
      const names=scheduleRequests.get(body.operation);if(!names)fail('local_authorization_request');
      if(body.operation.includes('display-')&&!localSchedules.previewDisplayImport){empty(res,404);return;}
      if(body.operation.endsWith('-display-rollback')&&!localSchedules.previewDisplayRollback){empty(res,404);return;}
+     if(body.operation==='cancel-import'&&!localSchedules.cancelImport){empty(res,404);return;}
      if(body.operation==='get-display-version'&&!localSchedules.getDisplayVersion){empty(res,404);return;}
      if(body.operation==='get-import-source-status'&&!localSchedules.getImportSourceStatus){empty(res,404);return;}
      if(['list-schedules','list-schedule-sources'].includes(body.operation)){

@@ -34,7 +34,7 @@ function parseRows(table,lastRow){
  });
 }
 
-export async function captureSheetsSchedule(source){
+export async function captureSheetsSchedule(source,signal){
  let token;
  try{token=new TextDecoder('utf-8',{fatal:true}).decode(readLocalFile(source.token_file,16384)).trim();}
  catch{reject('schedule_capture_credential');}
@@ -47,7 +47,7 @@ export async function captureSheetsSchedule(source){
  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),10000);
  let raw;
  try{
-  const response=await fetch(url,{headers:{Authorization:'Bearer '+token},redirect:'error',signal:controller.signal});
+  const response=await fetch(url,{headers:{Authorization:'Bearer '+token},redirect:'error',signal:signal?AbortSignal.any([controller.signal,signal]):controller.signal});
   if(response.status!==200||!response.body)reject('schedule_capture_unavailable');
   const chunks=[];let size=0;
   for await(const bytes of response.body){

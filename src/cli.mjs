@@ -168,7 +168,7 @@ try{
  if(importing||readingImport){
   if(importing&&!options['--source-profile'])throw new Error('arguments');
   const result=await scheduleImport(options['--data-dir'],options['--import-id'],options['--source-profile'],command==='import-sheets-schedule'?'sheets':'postgres');
-  if(importing&&result.state==='failed')process.exitCode=1;
+  if(importing&&['failed','cancelled'].includes(result.state))process.exitCode=1;
   emit(result);
  }
  else if(command==='init-storage')emit({event:'storage_initialized',...initializeStorage(options['--data-dir']),ready:false});
