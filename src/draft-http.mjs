@@ -64,6 +64,7 @@ const eventBindingRequests=new Map([
  ['create-context',['ttl_ms','max_unique_requests']],
  ['approve',['query','approval','context_id']],
  ['inspect',['approval_id']],
+ ['prepare-publication-policy',['policy_id','revision','not_before_ns','expires_ns','max_condition_nodes','sources']],
  ['revoke',['approval','context_id']]
 ]);
 const eventApprovalView=({scope,approval_id,revision,state,candidate,approval_ref,previous_ref,protection})=>
@@ -159,6 +160,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    case 'approve':return eventApprovalView(await bindingApprovals.approveEventCurrent(handle,request.query,request.approval,
     {context_id:request.context_id,operation_id:'approveDefinitionBindings'}));
    case 'inspect':return eventApprovalView(bindingApprovals.getEventApproval(handle,request.approval_id));
+   case 'prepare-publication-policy':return bindingApprovals.prepareEventPublicationPolicy(handle,request);
    case 'revoke':return eventApprovalView(bindingApprovals.revokeEventApproval(handle,request.approval,
     {context_id:request.context_id,operation_id:'revokeBindingApproval'}));
    default:fail('local_authorization_request');

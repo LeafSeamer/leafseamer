@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {canonical,digest,same} from './runtime/auth-clock-value.mjs';
+import {clockInteger} from './runtime/native-clock.mjs';
 import {deviceBindingsBundle} from './runtime/peer-device-bindings.mjs';
 import {validateAutomationModel} from './sdk/automation-program.mjs';
 const need=(ok,code)=>{if(!ok)throw Object.assign(new Error('binding_approval_'+code),{code:'binding_approval_'+code});};
@@ -145,7 +146,7 @@ export function bindingApprovalStore({db,service,isOpen,authority,receiver,event
   try{
    return writer(()=>{
     const originals=observation.current(),[origin,catalog]=originals,body={definition_id:definitionId,...eventBindingCandidate(origin,catalog)};
-    const result=visit({...body,candidate_digest:digest(body)},origin.pairing_ref);
+    const result=visit({...body,candidate_digest:digest(body)},origin.pairing_ref,origin.reply.bundle.registration.binding_ref.delivery_semantics);
     need(same(observation.current(),originals),'event_source_changed');return result;
    });
   }finally{observation.release();}
@@ -163,6 +164,12 @@ export function bindingApprovalStore({db,service,isOpen,authority,receiver,event
   return {...value,approval_ref:{id,revision:String(revision),digest:hash}};
  }
  const eventHead=id=>decodeEventApproval(db.prepare(eventColumns+' WHERE approval_id=? ORDER BY revision DESC LIMIT 1').raw().get(id));
+ function policySource(authentication,ref){
+  const head=eventHead(ref.id),proof=candidateProof(authentication,head.candidate.definition_id);
+  need(head.state==='approved'&&same(head.approval_ref,ref),'event_approval_revision');
+  pairings.requireActivatedInTransaction(head.pairing_ref);
+  return {head,proof};
+ }
  function priorEvent(actor,request){
   const row=db.prepare(eventColumns+' WHERE actor_digest=? AND request_id=?').raw().get(digest(actor),request.request_id);
   if(!row)return null;
@@ -287,6 +294,44 @@ export function bindingApprovalStore({db,service,isOpen,authority,receiver,event
   }};
  }
  const eventApprovals=Number(service.schema_revision)>=11?{
+  async prepareEventPublicationPolicy(authentication,input){
+   fields(input,'policy_id,revision,not_before_ns,expires_ns,max_condition_nodes,sources');
+   const {policy_id,revision,not_before_ns,expires_ns,max_condition_nodes,sources}=structuredClone(input);
+   try{need(clockInteger(not_before_ns)<clockInteger(expires_ns),'request');}catch{need(false,'request');}
+   need(Number.isInteger(max_condition_nodes)&&max_condition_nodes>=1&&max_condition_nodes<=1048576&&Array.isArray(sources)&&sources.length>0,'request');
+   const policy_ref={kind:'policy',scope,object_id:policy_id,revision,digest:digest(null)};
+   validateAutomationModel('LifecyclePolicyRef',policy_ref);
+   const keys=new Set();
+   const selections=writer(()=>sources.map(item=>{
+    fields(item,'approval_ref,max_age_ms');const {approval_ref:ref,max_age_ms}=item;
+    fields(ref,'id,revision,digest');uuid(ref.id);hash(ref.digest);
+    need(ref.revision==='1'&&Number.isSafeInteger(max_age_ms)&&max_age_ms>=0,'request');
+    const {head,proof}=policySource(authentication,ref),{authority_id,registration_ref}=head.candidate.binding.value;
+    const key=canonical([authority_id,registration_ref]);need(!keys.has(key),'request');keys.add(key);
+    return {ref,max_age_ms,head,proof,key};
+   }));
+   selections.sort((a,b)=>a.key<b.key?-1:1);
+   const event_age_limits=[];
+   for(const {ref,head,proof,max_age_ms} of selections){
+    const limit=await readEventCandidate(head.candidate.definition_id,head.request.source,(candidate,pairing,delivery)=>{
+     need(same(policySource(authentication,ref).proof,proof),'authority_changed');
+     need(same(pairing,head.pairing_ref)&&same(candidate,head.candidate),'event_source_changed');
+     const {authority_id,registration_ref}=candidate.binding.value;
+     const capture_semantics={discrete:'event_occurrence',sampled:'sampled_observation'}[delivery];
+     need(capture_semantics,'event_source_changed');
+     return {authority_id,registration_ref,capture_semantics,max_age_ms};
+    });
+    event_age_limits.push(limit);
+   }
+   return writer(()=>{
+    for(const {ref,proof} of selections)need(same(proof,policySource(authentication,ref).proof),'authority_changed');
+    const limits={event_age_limits,max_condition_nodes};
+    policy_ref.digest=digest(limits);
+    const approval={format:'leafseamer.publication-policy-approval/2',policy_ref,not_before_ns,expires_ns,...limits};
+    const approval_json=canonical(approval);need(Buffer.byteLength(approval_json)<=16384,'request');
+    return {policy_ref,approval_json,approval_sha256:digest(approval)};
+   });
+  },
   async approveEventCurrent(authentication,query,input,context){
    fields(input,'approval_id,definition_id,expected_candidate_digest,request_id');
    for(const key of ['approval_id','definition_id','request_id'])uuid(input[key]);hash(input.expected_candidate_digest);

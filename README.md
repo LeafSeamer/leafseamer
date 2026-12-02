@@ -356,9 +356,14 @@ Schema 5 的已配置 HTTPS 入口支持 product9 `createRun` 和 `getRun`。创
 | `create-context` | `{ttl_ms, max_unique_requests}`，返回批准和撤销使用的 `context_id` |
 | `approve` | `{query, approval, context_id}`。`approval` 包含 `request_id`、`approval_id`、`definition_id` 和审阅结果的 `expected_candidate_digest` |
 | `inspect` | `{approval_id}`，返回当前批准修订 |
+| `prepare-publication-policy` | `{policy_id, revision, not_before_ns, expires_ns, max_condition_nodes, sources}`。`sources` 是非空数组，每项包含当前 `approval_ref` 和允许的最大年龄 `max_age_ms` |
 | `revoke` | `{approval, context_id}`。`approval` 包含 `request_id`、`definition_id` 和当前 `approval_ref` |
 
 候选和当前批准查询要求 `auth.read` 及当前定义读取权限。批准和撤销采用两侧的 `auth.manage`、当前定义范围及原近期认证期限，请求上下文绑定同一个令牌。撤销后，用到该批准的新发布请求会被拒绝，原发布制品仍可按权限查询。
+
+准备事件年龄策略时，调用者须对每个来源所属的定义有读取权限。Seamer 逐项向配对的 Controller 复核事件登记和设备目录，按来源身份排序，并在返回前再次检查批准修订。来源重复、批准已撤销或登记发生变化时，整个请求失败。有效期使用纳秒十进制字符串，`max_age_ms` 为非负整数，`max_condition_nodes` 的范围为 1 至 1048576。
+
+成功时，`result.policy_ref` 标识本次策略，`result.approval_json` 是供部署人员审阅的完整策略文件内容。将该字符串按 UTF-8 原样保存，无 BOM 和末尾换行，再用 `result.approval_sha256` 核对文件。当前安装继续使用已经选定的策略，启用新文件需要单独的部署操作。
 
 停机后执行 `leafseamer migrate-storage --data-dir <绝对路径> --to-revision 12`，可让已撤销的事件或设备绑定触发关联运行批准的保护通知。迁移以原制品记录的精确引用建立索引，并保留原批准、撤销和回执。启动后，Seamer 从账本恢复待处理撤销，复核原件后将受影响的运行批准及逐目标通知同事务入队。原批准及请求仍可查回。Controller 的回执确认已持久拒绝批准身份，设备资源保护保持待完成。普通启动不自动迁移。
 
