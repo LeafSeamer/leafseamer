@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {randomUUID as id} from 'node:crypto';
+import {createHash,randomUUID as id} from 'node:crypto';
 import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
@@ -18,7 +18,7 @@ import {peerCertificates} from '../../leafseamer-controller/test/fixtures/peer-c
 import {triggerReference} from './fixtures/trigger-reference.mjs';
 
 const packageRoot=process.env.LEAFSEAMER_PACKAGE_UNDER_TEST??fileURLToPath(new URL('../',import.meta.url));
-const {migrateStorage,openStorage}=await import(pathToFileURL(path.join(packageRoot,'dist','storage.mjs')));
+const {migrateStorage,openStorage,verifyBackupSnapshot}=await import(pathToFileURL(path.join(packageRoot,'dist','storage.mjs')));
 const {automationRunStore}=await import(pathToFileURL(path.join(packageRoot,'dist','automation-run-store.mjs')));
 const {scheduleStore}=await import(pathToFileURL(path.join(packageRoot,'dist','schedule-store.mjs')));
 const {startScheduleMonitor}=await import(pathToFileURL(path.join(packageRoot,'dist','schedule-monitor.mjs')));
@@ -34,6 +34,35 @@ const {startPeerPairingTransport}=await import(pathToFileURL(path.join(packageRo
 const {automationCommandIdentity}=await import(pathToFileURL(path.join(packageRoot,'dist','runtime','peer-automation-command.mjs')));
 const {startDraftHttp}=await import(pathToFileURL(path.join(packageRoot,'dist','draft-http.mjs')));
 const {createClient,contractSelection}=await import(pathToFileURL(path.join(packageRoot,'dist','sdk','index.mjs')));
+async function verifyRecoveryBackup(db,fixture,executionId,unsettled){
+ const copy=path.join(fixture.dir,'recovery-backup.sqlite');
+ await db.backup(copy);
+ const file=new Database(copy,{fileMustExist:true});
+ try{file.pragma('journal_mode=DELETE');}finally{file.close();}
+ const {service_id,database_instance_id,schema_revision,request_epoch}=fixture.store.identity;
+ const receipt={state:'staged',engine:'3.53.4',backup_operation_id:id(),
+  scope:{authority:'seamer',service_id,database_instance_id,schema_revision,request_epoch,control_epoch:null}};
+ function verify(){
+  const bytes=fs.readFileSync(copy);
+  return verifyBackupSnapshot(copy,{...receipt,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')});
+ }
+ assert.equal(verify().execution_inventory.active,unsettled?1:0);
+ const damaged=new Database(copy,{fileMustExist:true});
+ try{
+  const trigger=unsettled?'automation_execution_head_no_delete':'automation_recovery_execution_commit_no_update';
+  const sql=damaged.prepare('SELECT sql FROM sqlite_schema WHERE name=?').pluck().get(trigger);
+  damaged.transaction(()=>{
+   damaged.exec('DROP TRIGGER '+trigger);
+   const changed=unsettled?damaged.prepare('DELETE FROM automation_execution_head').run():
+    damaged.prepare('UPDATE automation_recovery_execution_commit SET notification_jcs=? WHERE execution_id=?').run('{}',executionId);
+   assert.equal(changed.changes,1);
+   damaged.exec(sql);
+  })();
+  assert.deepEqual(damaged.pragma('foreign_key_check'),[]);
+ }finally{damaged.close();}
+ assert.throws(verify,{code:'backup_snapshot_inventory'});
+}
+
 const actionControllerRoot=process.env.LEAFSEAMER_ACTION_CONTROLLER_TEST_ROOT;
 const controllerActions=actionControllerRoot?await import(pathToFileURL(path.join(actionControllerRoot,'dist','peer-action-admission.mjs'))):null;
 const ref=(kind,scope,object_id,digest)=>({kind,scope,object_id,revision:'1',digest});
@@ -1641,6 +1670,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
              assert.equal(db.prepare('SELECT count(*) FROM automation_execution_head WHERE execution_id=?').pluck().get(executionId),0);
              assert.throws(()=>db.exec('DELETE FROM automation_recovery_execution_commit'),/immutable_recovery_execution_commit/);
             }
+            await verifyRecoveryBackup(db,f,operation.new_execution_id,settlementRollback);
             assert.deepEqual(await startExecution(),starts[0]);
             assert.deepEqual(read().completion,result.completion);
             assert.equal(recoveryCommandCalls,reconcileRecovery?0:2);

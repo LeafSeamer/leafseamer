@@ -46,6 +46,56 @@ export function recoveryCompletionEvidence(steps){
  return evidence;
 }
 
+export function recoveryStartSteps(original,registration,grants,previous,allowReconciliation){
+ const {mode,items}=original.plan;
+ need(same(previous?.execution_ref,original.operation.source_execution_ref)&&items.length===previous.steps.length&&
+  (mode==='execute'&&previous.execution.origin_kind==='trigger'||allowReconciliation&&mode==='reconcile_commit'&&
+   items.every(item=>item.decision==='retain_success')),'run_recovery_preparation_changed');
+ return original.plan.items.map((item,index)=>{
+  const {plan}=previous.steps[index];
+  need(item.step_id===plan.step_id&&item.plan_digest===digest(plan)&&['retain_success','execute_new'].includes(item.decision),
+   'run_recovery_preparation_changed');
+  let grant_ref=null;
+  if(item.decision==='execute_new'&&plan.payload.kind==='action'){
+   const {controller_scope,device_action}=plan.payload.binding.target;
+   const target=registration.plans.findIndex(({request})=>same(request.controller_scope,controller_scope)&&
+    request.grant_intent.device_actions.some(action=>same(action,device_action)));
+   need(target>=0,'run_recovery_preparation_changed');
+   grant_ref=grants[target].grant_ref;
+  }
+  return {...item,grant_ref};
+ });
+}
+
+export function readRecoveryExecution(executionId,{scope,recoveries,recoveryPreparations,executions,recoveryDispatch,recoveryCommits}){
+ const recovery=recoveries.execution(executionId);
+ if(!recovery)return null;
+ const registration=recoveryPreparations.read(recovery),bound=recoveryPreparations.binding(recovery,registration);
+ const started=recoveryPreparations.start(recovery,bound);
+ if(!started)return null;
+ const {operation}=recovery,{start,start_ref}=started,previous=executions.read(operation.source_execution_ref.object_id);
+ need(same(previous?.execution_ref,operation.source_execution_ref)&&
+  same(start.steps,recoveryStartSteps(recovery,registration,bound.binding.grants,previous,Boolean(recoveryCommits))),'run_recovery_dispatch_integrity');
+ const steps=start.steps.map((item,index)=>{
+  const source_step=previous.steps[index],{plan:source_step_plan,prepared_parameters:source_parameters}=source_step;
+  const plan={...source_step_plan,execution_id:executionId};
+  if(item.grant_ref)plan.payload={...plan.payload,binding:{...plan.payload.binding,grant_ref:item.grant_ref}};
+  return {item,plan,source_step,source_step_plan,source_parameters:source_parameters??null};
+ });
+ const execution={format:'leafseamer.recovery-action-execution/1',origin_kind:'recovery',execution_id:executionId,scope,
+  run_id:operation.run_id,definition_version:registration.plans[0].request.definition_version,
+  arm_generation:operation.recovery_generation,artifact_ref:registration.artifact_ref,service_boot_id:start.service_boot_id,
+  reservation_ref:recovery.execution_ref,binding_ref:bound.binding_ref,start_ref,origin_digest:start_ref.digest,
+  steps:steps.map(({plan})=>({step_id:plan.step_id,plan_digest:digest(plan)})),
+  grant_basis:bound.binding.grants.map(member=>({...member,eligible_before_ns:start.eligible_before_ns})),approved_before_ns:start.eligible_before_ns};
+ const execution_ref={kind:'execution',scope,object_id:executionId,revision:'2',digest:digest(execution)};
+ const value=recoveryDispatch.read({execution,execution_ref,steps,recovery,registration,bound,started,source:previous.execution});
+ const completion=recoveryCommits?.read(executionId)??null;
+ if(completion)need(same(completion.body.execution_ref,execution_ref)&&same(completion.body.steps,recoveryCompletionEvidence(value.steps))&&
+  same(completion.body.operation_ref,recovery.operation_ref)&&same(completion.body.start_ref,start_ref),'execution_commit_integrity');
+ return {...value,completion};
+}
+
 export function automationRecoveryDispatchStore(db,{withDelays=false}={}){
  const submissions=automationSubmissionStore(db,{withTerminals:true,recovery:true});
  const originals=db.prepare('SELECT step_id,body_jcs,body_digest,ready_jcs,ready_digest FROM automation_recovery_dispatch_action_parameters WHERE execution_id=?').raw();

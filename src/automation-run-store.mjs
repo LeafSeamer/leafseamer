@@ -19,7 +19,7 @@ import {automationExecutionCommit,completionEvidence,mayContinueAfterFailure,nex
 import {automationRecoveryPreviewStore,recoveryPlan} from './automation-recovery-preview.mjs';
 import {automationRecoveryOperationStore,recoveryReceipt} from './automation-recovery-operation.mjs';
 import {automationRecoveryPreparationStore} from './automation-recovery-preparation.mjs';
-import {automationRecoveryDispatchStore,recoveryCompletionEvidence,recoveryStepEvidence} from './automation-recovery-dispatch.mjs';
+import {automationRecoveryDispatchStore,recoveryCompletionEvidence,recoveryStepEvidence,recoveryStartSteps,readRecoveryExecution} from './automation-recovery-dispatch.mjs';
 
 const fields=(value,names)=>value&&Object.keys(value).sort().join(',')===names;
 const view=({last_receive_cursor,ingest_revision,dependency_digest,run_arm_completion_ref,arm_source_baselines,trigger_pause_revision,...run})=>({...run,last_receive_seq:last_receive_cursor.receive_sequence});
@@ -1800,7 +1800,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
      const committed=bound?recoveryPreparations.recordStart(original,bound,{
       ...common,format:'leafseamer.recovery-start/1',binding_ref:bound.binding_ref,previous_run_revision:run.revision,
       run_revision:nextExecutionRevision(run.revision),slot_revision:original.operation.committed_slot_revision,
-      state:'start_recorded',steps:recoveryStartSteps(original,registration,grants,executions.read(original.operation.source_execution_ref.object_id))
+      state:'start_recorded',steps:recoveryStartSteps(original,registration,grants,executions.read(original.operation.source_execution_ref.object_id),Boolean(recoveryCommits))
      }):recoveryPreparations.bind(original,registration,{
       ...common,format:'leafseamer.recovery-execution-binding/1',run_revision:run.revision,
       registration_digest:digest(registration),plan_digest:original.operation.plan_digest,grants
@@ -1834,26 +1834,6 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    throw error;
   }finally{pendingRecoveryBindings--;}
  }
- function recoveryStartSteps(original,registration,grants,previous){
-  const {mode,items}=original.plan;
-  need(same(previous?.execution_ref,original.operation.source_execution_ref)&&items.length===previous.steps.length&&
-   (mode==='execute'&&previous.execution.origin_kind==='trigger'||recoveryCommits&&mode==='reconcile_commit'&&
-    items.every(item=>item.decision==='retain_success')),'run_recovery_preparation_changed');
-  return original.plan.items.map((item,index)=>{
-   const {plan}=previous.steps[index];
-   need(item.step_id===plan.step_id&&item.plan_digest===digest(plan)&&['retain_success','execute_new'].includes(item.decision),
-    'run_recovery_preparation_changed');
-   let grant_ref=null;
-   if(item.decision==='execute_new'&&plan.payload.kind==='action'){
-    const {controller_scope,device_action}=plan.payload.binding.target;
-    const target=registration.plans.findIndex(({request})=>same(request.controller_scope,controller_scope)&&
-     request.grant_intent.device_actions.some(action=>same(action,device_action)));
-    need(target>=0,'run_recovery_preparation_changed');
-    grant_ref=grants[target].grant_ref;
-   }
-   return {...item,grant_ref};
-  });
- }
  async function startRecoveryExecution(authentication,runId,operationId,request){
   need(fields(request,'binding_ref,context_id'),'run_recovery_preview_reference');
   const {context_id,binding_ref}=structuredClone(request);
@@ -1866,32 +1846,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   return result;
  }
  function readRecoveryDispatch(executionId){
-  const recovery=recoveries.execution(executionId);
-  if(!recovery)return null;
-  const registration=recoveryPreparations.read(recovery),bound=recoveryPreparations.binding(recovery,registration);
-  const started=recoveryPreparations.start(recovery,bound);
-  if(!started)return null;
-  const {operation}=recovery,{start,start_ref}=started,previous=executions.read(operation.source_execution_ref.object_id);
-  need(same(previous?.execution_ref,operation.source_execution_ref)&&
-   same(start.steps,recoveryStartSteps(recovery,registration,bound.binding.grants,previous)),'run_recovery_dispatch_integrity');
-  const steps=start.steps.map((item,index)=>{
-   const source_step=previous.steps[index],{plan:source_step_plan,prepared_parameters:source_parameters}=source_step;
-   const plan={...source_step_plan,execution_id:executionId};
-   if(item.grant_ref)plan.payload={...plan.payload,binding:{...plan.payload.binding,grant_ref:item.grant_ref}};
-   return {item,plan,source_step,source_step_plan,source_parameters:source_parameters??null};
-  });
-  const execution={format:'leafseamer.recovery-action-execution/1',origin_kind:'recovery',execution_id:executionId,scope,
-   run_id:operation.run_id,definition_version:registration.plans[0].request.definition_version,
-   arm_generation:operation.recovery_generation,artifact_ref:registration.artifact_ref,service_boot_id:start.service_boot_id,
-   reservation_ref:recovery.execution_ref,binding_ref:bound.binding_ref,start_ref,origin_digest:start_ref.digest,
-   steps:steps.map(({plan})=>({step_id:plan.step_id,plan_digest:digest(plan)})),
-   grant_basis:bound.binding.grants.map(member=>({...member,eligible_before_ns:start.eligible_before_ns})),approved_before_ns:start.eligible_before_ns};
-  const execution_ref={kind:'execution',scope,object_id:executionId,revision:'2',digest:digest(execution)};
-  const value=recoveryDispatch.read({execution,execution_ref,steps,recovery,registration,bound,started,source:previous.execution});
-  const completion=recoveryCommits?.read(executionId)??null;
-  if(completion)need(same(completion.body.execution_ref,execution_ref)&&same(completion.body.steps,recoveryCompletionEvidence(value.steps))&&
-   same(completion.body.operation_ref,recovery.operation_ref)&&same(completion.body.start_ref,start_ref),'execution_commit_integrity');
-  return {...value,completion};
+  return readRecoveryExecution(executionId,{scope,recoveries,recoveryPreparations,executions,recoveryDispatch,recoveryCommits});
  }
  function recoveryCanRun(recovery,revision){
   const original=recoveryPreparations.start(recovery);
