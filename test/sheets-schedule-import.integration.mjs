@@ -34,13 +34,13 @@ test('安装命令将 Sheets 单次响应持久化并经人员审阅发布展示
   if(url.origin!=='https://sheets.googleapis.com')throw new Error('unexpected_origin');
   return send(new URL(url.pathname+url.search,'http://127.0.0.1:${server.address().port}'),options);
  };`);
- async function run(args,exit=0){
-  const result=await promisify(execFile)(process.execPath,['--import',pathToFileURL(transport).href,cli,...args,'--data-dir',db],
+ async function run(args,exit=0,directory=db){
+  const result=await promisify(execFile)(process.execPath,['--import',pathToFileURL(transport).href,cli,...args,'--data-dir',directory],
    {timeout:20000,maxBuffer:24*1024*1024}).then(value=>({...value,code:0}),error=>error);
   assert.equal(result.code,exit,result.stderr);assert.ok(!(result.stdout+result.stderr).includes(token));
   return JSON.parse(result.stdout||result.stderr);
  }
- const identity=await run(['init-storage']);
+ const identity=await run(['init-storage','--to-revision','current']);
  const source={format:'leafseamer.sheets-display-source/1',source_id:randomUUID(),revision:1,seamer_id:identity.service_id,
   database_instance_id:identity.database_instance_id,spreadsheet_id:'schedule_example',sheet_name:"節目'表",last_row:100,
   timezone:'Asia/Tokyo',token_file:tokenFile};
@@ -49,9 +49,10 @@ test('安装命令将 Sheets 单次响应持久化并经人员审阅发布展示
  const header=['title','source_record_key','display_time'];
  const setRows=rows=>{payload=JSON.stringify({spreadsheetId:source.spreadsheet_id,valueRanges:[{
   range:"'節目''表'!A1:C100",majorDimension:'ROWS',values:[header,...rows]}]});};
- await run(['migrate-storage','--to-revision','51']);
- assert.equal((await load(randomUUID(),1)).error,'schedule_import_migration_required');
- await run(['migrate-storage','--to-revision','58']);
+ const legacy=db+'-legacy',older=await run(['init-storage','--to-revision','51'],0,legacy);
+ const legacyProfile=path.join(dir,'legacy.json');
+ fs.writeFileSync(legacyProfile,JSON.stringify({...source,seamer_id:older.service_id,database_instance_id:older.database_instance_id}));
+ assert.equal((await run(['import-sheets-schedule','--import-id',randomUUID(),'--source-profile',legacyProfile],1,legacy)).error,'schedule_import_migration_required');
  setRows([['首场','a','09:30'],['第二场','b']]);
  const first=await load();assert.equal(first.capture.coherence,'single_response');
  assert.equal(Buffer.from(first.capture.response_base64,'base64').toString(),payload);

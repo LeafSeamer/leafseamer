@@ -16,9 +16,13 @@ npm --prefix ../leafseamer-sdk run build
 npm --prefix ../leafseamer-controller run build
 npm run build:native -- --headers <Node头文件绝对目录> --node-library <Windows node.lib绝对路径>
 npm run build
-node --disallow-code-generation-from-strings dist/cli.mjs init-storage --data-dir <数据绝对目录>
+node --disallow-code-generation-from-strings dist/cli.mjs init-storage --data-dir <数据绝对目录> --to-revision current
 node --disallow-code-generation-from-strings dist/cli.mjs start --data-dir <数据绝对目录> --port 0
 ```
+
+`--to-revision current` 选择本安装包包含的最新数据库版本。新安装在数据目录内构建并校验数据库，再通过同卷硬链接独占创建 `seamer.sqlite`，因此数据卷需要支持硬链接。已有数据库时初始化会报 `database_already_exists`。省略初始化的版本参数仍创建 Schema 1，也可以显式指定安装包支持的修订号。
+
+已有实例先停止服务，再执行 `leafseamer migrate-storage --data-dir <数据绝对目录> --to-revision current`。迁移成功后查看回执的 `schema_revision`。重复迁移到同一版本会返回已有身份。普通启动沿用原数据库版本。
 
 Linux构建省略 `--node-library`。也可显式运行 `npm run build -- --native-artifacts <制品绝对目录>`，采用 `runtime-inputs.json` 中固定摘要的现有原生时钟制品。采用路径核验制品清单、构建时的源码和 CMake 摘要、平台、Node 版本及二进制，本机构建核验当前源码。完成构建后可用 `npm pack --ignore-scripts` 打包，安装包运行不依赖邻仓路径。
 

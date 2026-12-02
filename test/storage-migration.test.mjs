@@ -7,7 +7,8 @@ import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 const packageRoot=process.env.LEAFSEAMER_PACKAGE_UNDER_TEST??fileURLToPath(new URL('../',import.meta.url));assert.ok(path.isAbsolute(packageRoot));
 const load=name=>import(pathToFileURL(path.join(packageRoot,'dist',name)));
-import {spawnSync} from 'node:child_process';
+import {execFile,spawnSync} from 'node:child_process';
+import {promisify} from 'node:util';
 import Database from 'better-sqlite3';
 const {initializeStorage,migrateStorage,openStorage}=await load('storage.mjs');
 const {bindingApprovalStore}=await load('binding-approval-store.mjs');
@@ -89,6 +90,54 @@ test('迁移后的摘要或版本失配拒绝打开且不修补原件',t=>{
  inspect(dir,db=>db.exec("DROP TRIGGER schema_migration_no_update; UPDATE schema_migration SET script_digest='changed' WHERE to_revision='2'"));
  assert.throws(()=>openStorage(dir),e=>e.code==='migration_mismatch');assert.throws(()=>migrateStorage(dir,'2'),e=>e.code==='migration_mismatch');
  assert.equal(originals(dir).schema_migration[1][3],'changed');
+});
+test('安装包当前版本并发初始化只发布一个完整实例',async t=>{
+ const dir=directory(t),cli=path.join(packageRoot,'dist/cli.mjs');
+ const args=[cli,'init-storage','--data-dir',dir,'--to-revision','current'];
+ const start=()=>promisify(execFile)(process.execPath,args,{windowsHide:true});
+ const results=await Promise.allSettled([start(),start()]);
+ const successful=results.filter(result=>result.status==='fulfilled');
+ assert.equal(successful.length,1);
+ const created=JSON.parse(successful[0].value.stdout);
+ const failure=results.find(result=>result.status==='rejected').reason;
+ assert.equal(failure.code,1);
+ assert.equal(JSON.parse(failure.stderr).error,'database_already_exists');
+ assert.equal(created.event,'storage_initialized');
+ assert.equal(created.ready,false);
+ assert.ok(Number(created.schema_revision)>=58);
+ assert.deepEqual(fs.readdirSync(dir),['seamer.sqlite']);
+ const status=await promisify(execFile)(process.execPath,[cli,'identity-status','--data-dir',dir]);
+ assert.deepEqual(JSON.parse(status.stdout),{...created,event:'identity_status'});
+ const invalid=path.join(dir,'invalid');
+ for(const target of ['0','058','current ','999']){
+  assert.throws(()=>initializeStorage(invalid,target),{code:'migration_target'});
+  assert.equal(fs.existsSync(invalid),false);
+ }
+ fs.mkdirSync(invalid);
+ const journal=path.join(invalid,'seamer.sqlite-journal');
+ fs.writeFileSync(journal,'existing');
+ assert.throws(()=>initializeStorage(invalid,'current'),{code:'database_already_exists'});
+ assert.deepEqual(fs.readdirSync(invalid),['seamer.sqlite-journal']);
+ assert.equal(fs.readFileSync(journal,'utf8'),'existing');
+});
+test('安装包当前版本显式升级保留非空库身份、草稿及原迁移',t=>{
+ const {dir,identity}=seeded(t),before=originals(dir),cli=path.join(packageRoot,'dist/cli.mjs');
+ const args=[cli,'migrate-storage','--data-dir',dir,'--to-revision','current'];
+ const active=openStorage(dir);
+ try{assert.throws(()=>migrateStorage(dir,'current'),{code:'database_in_use'});}finally{active.close();}
+ const first=spawnSync(process.execPath,args,{encoding:'utf8',windowsHide:true});
+ assert.equal(first.status,0,first.stderr);
+ const migrated=JSON.parse(first.stdout);
+ assert.ok(Number(migrated.schema_revision)>=58);
+ assert.deepEqual(migrated,{...identity,schema_revision:migrated.schema_revision,event:'storage_migrated',ready:false});
+ const after=originals(dir);
+ assert.deepEqual(after.schema_migration.slice(0,before.schema_migration.length),before.schema_migration);
+ for(const table of Object.keys(before).filter(name=>name.startsWith('definition_')))assert.deepEqual(after[table],before[table],table);
+ const replay=spawnSync(process.execPath,args,{encoding:'utf8',windowsHide:true});
+ assert.equal(replay.status,0,replay.stderr);
+ assert.deepEqual(JSON.parse(replay.stdout),migrated);
+ assert.deepEqual(originals(dir),after);
+ assert.throws(()=>migrateStorage(dir,'2'),{code:'migration_source'});
 });
 test('安装入口仅在显式命令与目标下迁移，不启动服务',t=>{
  const {dir}=seeded(t),cli=path.join(packageRoot,'dist/cli.mjs');

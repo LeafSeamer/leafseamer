@@ -156,6 +156,7 @@ try{
  const importing=['import-postgres-schedule','import-sheets-schedule'].includes(command),readingImport=command==='get-schedule-import';
  if(!importing&&!readingImport&&!['capture-postgres-schedule','init-storage','migrate-storage','identity-status','import-first-pairing','start','contained-core-auth','contained-core-linux','contained-compose-linux','start-protected-ingress'].includes(command)||args.length%2)throw new Error('arguments');
  const allowed=capture?['--psql','--service-file','--service']:['--data-dir',...(composeCore?['--bootstrap-policy','--ingress-profile','--clock-evidence-profile','--pairing-profile','--first-pairing-inbox','--reference-provider','--reference-capture']:containedLinux?['--host','--port','--bootstrap-policy','--clock-evidence-profile','--pairing-profile']:command==='start'||contained?['--host','--port','--pairing-profile',...(contained?supervisorOptions:[])]:ingress?['--ingress-profile']:command==='migrate-storage'?['--to-revision']:command==='import-first-pairing'?importOptions:[])];
+ if(command==='init-storage')allowed.push('--to-revision');
  if(command==='start')allowed.push('--schedule-poll-profile');
  if(importing||readingImport)allowed.push('--import-id');
  if(importing)allowed.push('--source-profile');
@@ -171,7 +172,7 @@ try{
   if(importing&&['failed','cancelled'].includes(result.state))process.exitCode=1;
   emit(result);
  }
- else if(command==='init-storage')emit({event:'storage_initialized',...initializeStorage(options['--data-dir']),ready:false});
+ else if(command==='init-storage')emit({event:'storage_initialized',...initializeStorage(options['--data-dir'],options['--to-revision']),ready:false});
  else if(command==='migrate-storage')emit({event:'storage_migrated',...migrateStorage(options['--data-dir'],options['--to-revision']),ready:false});
  else if(command==='identity-status'){const storage=openStorage(options['--data-dir']);try{emit({event:'identity_status',...storage.identity,ready:false});}finally{storage.close();}}
  else if(command==='import-first-pairing'){

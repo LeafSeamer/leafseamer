@@ -240,9 +240,15 @@ export function verifyBackupSnapshot(file,receipt){
   try{db?.close();}finally{if(fd!==undefined)fs.closeSync(fd);}
  }
 }
-export function migrateStorage(directory,targetRevision){
- const version=Number(targetRevision);
- need(targetRevision===String(version)&&Number.isInteger(version)&&version>=2&&version<=migrationDigests.length,'migration_target');let db;
+function resolveStorageRevision(requested,minimum){
+ if(requested==='current')return String(migrationDigests.length);
+ const version=Number(requested);
+ need(requested===String(version)&&Number.isInteger(version)&&version>=minimum&&version<=migrationDigests.length,'migration_target');
+ return requested;
+}
+export function migrateStorage(directory,requestedRevision){
+ const targetRevision=resolveStorageRevision(requestedRevision,2);
+ let db;
  try{
   db=open(filename(directory),{serviceOwner:true});const original=validate(db);
   if(original.schema_revision===targetRevision)return original;
@@ -268,8 +274,33 @@ export function migrateStorage(directory,targetRevision){
  }catch(error){if(error instanceof StorageError)throw error;throw new StorageError(error.code==='SQLITE_BUSY'?'database_in_use':'migration_failed');}
  finally{db?.close();}
 }
-export function initializeStorage(directory){
- return createStorage(directory,{service_id:crypto.randomUUID(),database_instance_id:crypto.randomUUID(),request_epoch:crypto.randomUUID()});
+export function initializeStorage(directory,requestedRevision='1'){
+ const targetRevision=resolveStorageRevision(requestedRevision,1);
+ const scope={service_id:crypto.randomUUID(),database_instance_id:crypto.randomUUID(),request_epoch:crypto.randomUUID()};
+ if(targetRevision==='1')return createStorage(directory,scope);
+ const file=filename(directory),parent=path.dirname(file);
+ fs.mkdirSync(parent,{recursive:true,mode:0o700});
+ need(!fs.lstatSync(file,{throwIfNoEntry:false}),'database_already_exists');
+ for(const suffix of ['-wal','-shm','-journal']){
+  need(!fs.lstatSync(file+suffix,{throwIfNoEntry:false}),'database_already_exists');
+ }
+ const stage=fs.mkdtempSync(path.join(parent,'.seamer-init-'));
+ const stagedFile=filename(stage);
+ try{
+  createStorage(stage,scope);
+  const identity=migrateStorage(stage,targetRevision);
+  need(['-wal','-shm','-journal'].every(suffix=>!fs.lstatSync(stagedFile+suffix,{throwIfNoEntry:false})),'database_create_failed');
+  const fd=fs.openSync(stagedFile,'r+');
+  try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+  fs.linkSync(stagedFile,file);
+  return identity;
+ }catch(error){
+  if(error instanceof StorageError)throw error;
+  throw new StorageError(error.code==='EEXIST'?'database_already_exists':'database_create_failed');
+ }finally{
+  for(const suffix of ['','-wal','-shm','-journal','.owner'])fs.rmSync(stagedFile+suffix,{force:true});
+  fs.rmdirSync(stage);
+ }
 }
 function createStorage(directory,scope){
  const file=filename(directory);fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});let handle;
