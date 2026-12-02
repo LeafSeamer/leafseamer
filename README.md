@@ -24,9 +24,9 @@ Linux构建省略 `--node-library`。也可显式运行 `npm run build -- --nati
 
 Linux 原生采集与 Controller 共用挂起及墙钟跳变检查。采集前后同步核验 `CLOCK_BOOTTIME` 和 `CLOCK_MONOTONIC` 的偏移，并检查绝对 `CLOCK_REALTIME` timerfd。发现确定的偏移变化、墙钟跳变或观察失效时，当次采集拒绝并在原生实例内锁存故障。单调读数仍供期限检查。活动部署电源策略、授时环境和认证资格还需独立验收。[Linux 时钟手册](https://man7.org/linux/man-pages/man2/clock_gettime.2.html) · [Linux timerfd 手册](https://man7.org/linux/man-pages/man2/timerfd_create.2.html)
 
-初始化以独占创建生成Seamer自己的service_id、database_instance_id和request_epoch；已存在文件拒绝覆盖。SQLite固定引擎与来源，使用WAL、FULL同步、外键和排他连接。每次运行生成新boot，普通重启保留稳定身份。数据库版本、迁移摘要或完整性异常拒绝打开；进程异常退出保留未关闭boot历史，不推断任何运行已经安全完成。
+初始化以独占创建生成 Seamer 自己的 service_id、database_instance_id 和 request_epoch。SQLite 使用固定引擎、WAL、FULL 同步和外键。Schema 48 的服务连接允许 Suite 在业务写入期间只读复制。Schema 47 及以前的服务连接仍独占业务库。服务启动、迁移和本机配对导入通过受保护数据目录里的空文件 `seamer.sqlite.owner` 互斥。该文件可保留在目录中，进程退出时操作系统释放锁。数据目录的写权限仅授予受信任的服务和维护方。每次启动生成新 boot，重启保留稳定身份和未关闭的 boot 历史。数据库版本、迁移摘要或完整性异常时拒绝打开。
 
-普通CLI只监听回环地址。`GET /health/live` 表示进程存活；`GET /health/ready` 始终为503，区分认证时钟未就绪与业务尚未完成。普通HTTP没有初始化、登录、配对或自动化写入口。`identity-status` 是本机只读身份诊断，运行中的排他连接会拒绝第二实例。
+普通CLI只监听回环地址。`GET /health/live` 表示进程存活；`GET /health/ready` 始终为503，区分认证时钟未就绪与业务尚未完成。普通HTTP没有初始化、登录、配对或自动化写入口。`identity-status` 是本机身份诊断，与服务启动共用实例锁。
 
 认证时钟代码和原生采样来自同一已固定Controller运行库源码，具体来源和字节摘要见 `runtime-inputs.json`；构建核对这些副本，更新须显式更换固定版本。Seamer在自己的进程采样、在自己的SQLite保存原件，不能使用远端tick。可信本机装配可向 `startSeamer` 提供认证资格提供者；普通CLI、环境变量和HTTP不能注入批准正文。缺环境批准保持unqualified，健康或采集失效锁存保护，重启不会恢复旧域资格。认证时钟可用仍不意味着业务可用。
 

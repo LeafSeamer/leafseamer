@@ -125,12 +125,38 @@ const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}
 function pragma(db,text){const statement=db.prepare('PRAGMA '+text);if(statement.reader)return statement.raw().get()?.[0];statement.run();}
 function rows(db,text){const statement=db.prepare(text),names=statement.columns().map(c=>c.name);return statement.raw().all().map(row=>Object.fromEntries(names.map((name,i)=>[name,row[i]])));}
 function filename(directory){need(typeof directory==='string'&&path.isAbsolute(directory),'absolute_data_directory_required');return path.join(path.resolve(directory),'seamer.sqlite');}
-function open(file){
+// The empty owner file stays in the protected service directory. SQLite releases
+// its exclusive transaction on close or process exit, including an unclean exit.
+function acquireServiceOwner(file){
+ const name=file+'.owner';
+ try{fs.closeSync(fs.openSync(name,'wx',0o600));}catch(error){if(error.code!=='EEXIST')throw error;}
+ const stat=fs.lstatSync(name);
+ need(stat.isFile()&&stat.nlink===1&&stat.size===0,'database_owner_file');
+ const owner=new Database(name,{fileMustExist:true,timeout:0});
+ try{
+  need(pragma(owner,'journal_mode=MEMORY')==='memory','database_owner_mode');
+  owner.exec('BEGIN EXCLUSIVE');
+  return owner;
+ }
+ catch(error){owner.close();throw error;}
+}
+function open(file,{serviceOwner=false,online=false}={}){
  const db=new Database(file,{fileMustExist:true,timeout:0});
  try{
   const [version,source]=db.prepare('SELECT sqlite_version(),sqlite_source_id()').raw().get();need(version===engine.version&&source===engine.source,'sqlite_engine_mismatch');
-  pragma(db,'foreign_keys=ON');pragma(db,'trusted_schema=OFF');pragma(db,'recursive_triggers=ON');pragma(db,'locking_mode=EXCLUSIVE');pragma(db,'wal_autocheckpoint=0');pragma(db,'synchronous=FULL');
-  for(const [key,value]of Object.entries({foreign_keys:1,trusted_schema:0,recursive_triggers:1,locking_mode:'exclusive',wal_autocheckpoint:0,synchronous:2}))need(pragma(db,key)===value,'sqlite_configuration');
+  pragma(db,'foreign_keys=ON');pragma(db,'trusted_schema=OFF');pragma(db,'recursive_triggers=ON');
+  if(serviceOwner){
+   const owner=acquireServiceOwner(file),close=db.close.bind(db);
+   db.close=()=>{try{return close();}finally{owner.close();}};
+  }
+  let locking='exclusive';
+  if(online){
+   // Select the legacy exclusive mode before the writer opens the WAL.
+   const probe=new Database(file,{readonly:true,fileMustExist:true,timeout:0});
+   try{if(pragma(probe,'user_version')>=48)locking='normal';}finally{probe.close();}
+  }
+  pragma(db,'locking_mode='+locking);pragma(db,'wal_autocheckpoint=0');pragma(db,'synchronous=FULL');
+  for(const [key,value]of Object.entries({foreign_keys:1,trusted_schema:0,recursive_triggers:1,locking_mode:locking,wal_autocheckpoint:0,synchronous:2}))need(pragma(db,key)===value,'sqlite_configuration');
   return db;
  }catch(error){db.close();throw error;}
 }
@@ -206,7 +232,7 @@ export function migrateStorage(directory,targetRevision){
  const version=Number(targetRevision);
  need(targetRevision===String(version)&&Number.isInteger(version)&&version>=2&&version<=migrationDigests.length,'migration_target');let db;
  try{
-  db=open(filename(directory));const original=validate(db);
+  db=open(filename(directory),{serviceOwner:true});const original=validate(db);
   if(original.schema_revision===targetRevision)return original;
   need(Number(original.schema_revision)<Number(targetRevision),'migration_source');
   pragma(db,'foreign_keys=OFF');need(pragma(db,'foreign_keys')===0,'sqlite_configuration');
@@ -309,7 +335,7 @@ export function prepareProtectedRecoveryStorage({sourceFile,receipt,targetDirect
  }finally{
   source?.close();
   if(stage){
-   for(const suffix of ['','-wal','-shm','-journal'])fs.rmSync(filename(stage)+suffix,{force:true});
+   for(const suffix of ['','-wal','-shm','-journal','.owner'])fs.rmSync(filename(stage)+suffix,{force:true});
    fs.rmdirSync(stage);
   }
  }
@@ -317,7 +343,7 @@ export function prepareProtectedRecoveryStorage({sourceFile,receipt,targetDirect
 export function importFirstPairingAuthorization(directory,input){
  let db;
  try{
-  db=open(filename(directory));
+  db=open(filename(directory),{serviceOwner:true});
   return db.transaction(()=>{
    const service=validate(db);
    need(Number(service.schema_revision)>=18,'first_pairing_import_migration_required');
@@ -334,7 +360,7 @@ export function openStorage(directory,{draftAuthority=null,publicationSource=nul
  need(publicationPolicy===null||publicationSource===null&&typeof publicationPolicy.assertCurrentInTransaction==='function','publication_source_configuration');
  need(armAdmissionPolicy===null||typeof armAdmissionPolicy.inspectInTransaction==='function','run_arm_policy_configuration');
  let db;try{
-  db=open(filename(directory));const value=validate(db),bootId=crypto.randomUUID();let closed=false,pairings=null,bindingApprovals=null,snapshotIngest=null,sourceTransportReader=null,serviceApprovalReader=null,runEndorsementReader=null,readRevokedEndorsement=null,sendProtection=null,observeProtection=null,preparationTransport=null,commandTransport=null,boundAuthority=draftAuthority;
+  db=open(filename(directory),{serviceOwner:true,online:true});const value=validate(db),bootId=crypto.randomUUID();let closed=false,pairings=null,bindingApprovals=null,snapshotIngest=null,sourceTransportReader=null,serviceApprovalReader=null,runEndorsementReader=null,readRevokedEndorsement=null,sendProtection=null,observeProtection=null,preparationTransport=null,commandTransport=null,boundAuthority=draftAuthority;
   let recoveryPreparationTransport=null;
   let reconcile=null;
   if(expectedIdentity!==null)need(value.service_id===expectedIdentity.service_id&&value.database_instance_id===expectedIdentity.database_instance_id,'protected_ingress_identity');

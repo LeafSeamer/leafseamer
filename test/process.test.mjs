@@ -9,7 +9,7 @@ import {spawn,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import {fileURLToPath} from 'node:url';
 import {startSeamer} from '../dist/server.mjs';
-import {initializeStorage,openStorage} from '../dist/storage.mjs';
+import {initializeStorage,migrateStorage,openStorage} from '../dist/storage.mjs';
 import {peerCertificates} from '../../leafseamer-controller/test/fixtures/peer-certificates.mjs';
 import {fixture} from './auth-clock-fixture.mjs';
 const cli=process.env.LEAFSEAMER_CLI_UNDER_TEST??fileURLToPath(new URL('../dist/cli.mjs',import.meta.url));assert.ok(path.isAbsolute(cli));
@@ -24,7 +24,8 @@ function launch(dir){
 }
 test('真实CLI进程独立启动、HTTP保护态、排他拒绝和进程终止后重启', {timeout:15000},async t=>{
  const dir=directory(t),init=spawnSync(process.execPath,['--disallow-code-generation-from-strings',cli,'init-storage','--data-dir',dir],{encoding:'utf8',windowsHide:true});
- assert.equal(init.status,0,init.stderr);const identity=JSON.parse(init.stdout);const first=launch(dir);t.after(()=>first.child.kill());
+ assert.equal(init.status,0,init.stderr);const identity=JSON.parse(init.stdout);migrateStorage(dir,'48');
+ const first=launch(dir);t.after(()=>first.child.kill());
  const ready=await first.listening;assert.equal(ready.authority,'seamer');assert.equal(ready.service_id,identity.service_id);assert.equal(ready.ready,false);
  const origin='http://127.0.0.1:'+ready.port;
  for(const [url,status]of [['/health/live',200],['/health/ready',503],['/.well-known/leafseamer-contracts',503],['/api/v1/runs',404]]){const response=await fetch(origin+url);assert.equal(response.status,status);assert.equal(response.headers.get('cache-control'),'no-store');}

@@ -5,18 +5,23 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
-import {initializeStorage,migrateStorage,openStorage,verifyBackupSnapshot} from '../dist/storage.mjs';
+import {importFirstPairingAuthorization,initializeStorage,migrateStorage,openStorage,verifyBackupSnapshot} from '../dist/storage.mjs';
 
 test('validates the exact standalone Schema 48 backup and its original scope',async t=>{
  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'leafseamer-seamer-backup-'));
+ let runtime;
  t.after(()=>{
+  runtime?.close();
   assert.equal(path.dirname(path.resolve(directory)),path.resolve(os.tmpdir()));
   fs.rmSync(directory,{recursive:true,force:true,maxRetries:5,retryDelay:50});
  });
  initializeStorage(directory);
  migrateStorage(directory,'48');
- const runtime=openStorage(directory),identity=runtime.identity;
- runtime.close();
+ runtime=openStorage(directory);
+ const identity=runtime.identity;
+ assert.throws(()=>openStorage(directory),{code:'database_in_use'});
+ assert.throws(()=>migrateStorage(directory,'48'),{code:'database_in_use'});
+ assert.throws(()=>importFirstPairingAuthorization(directory,{}),{code:'database_in_use'});
  const file=path.join(directory,'snapshot.sqlite');
  const source=new Database(path.join(directory,'seamer.sqlite'),{readonly:true,fileMustExist:true});
  try{await source.backup(file);}finally{source.close();}
@@ -43,6 +48,6 @@ test('validates the exact standalone Schema 48 backup and its original scope',as
  assert.ok(['-wal','-shm','-journal'].every(suffix=>!fs.existsSync(file+suffix)));
  const verified=new Database(file,{readonly:true,fileMustExist:true});
  try{
-  assert.deepEqual(verified.prepare('SELECT service_boot_id,state FROM service_boot').raw().all(),[[runtime.serviceBootId,'stopped']]);
+  assert.deepEqual(verified.prepare('SELECT service_boot_id,state FROM service_boot').raw().all(),[[runtime.serviceBootId,'started']]);
  }finally{verified.close();}
 });
