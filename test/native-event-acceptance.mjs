@@ -23,6 +23,13 @@ function requestHttps(origin,ca,{method,target,headers,body,credential}){
   req.on('error',reject);req.setTimeout(8000,()=>req.destroy(new Error('acceptance_https_timeout')));req.end(body);
  });
 }
+async function inspectStep(origin,ca,bearer,request,status='200'){
+ const body=Buffer.from(canonical({operation:'inspect-execution-step',request}));
+ const response=await requestHttps(origin,ca,{target:'/auth/local-run-approvals/v1',method:'POST',body,
+  headers:[bearer,['content-type','application/json'],['content-length',String(body.length)]]});
+ assert.equal(response.status,status,response.body.toString());
+ if(status==='200')return JSON.parse(response.body).result;
+}
 async function verifyRecovery({seamer,controller,frames,origin,ca,bearer,refresh,armed,executionId,original,terminal,approval,proposalRequest,controllerBinding,executeNew=false}){
  function send(operation,input){
   const body=Buffer.from(canonical({operation,request:input}));
@@ -142,6 +149,12 @@ async function verifyRecovery({seamer,controller,frames,origin,ca,bearer,refresh
  assert.equal(completion.notification.event_id,new_execution_id+'.completed');
  assert.deepEqual(completion.body.source_execution_ref,original.execution_ref);
  const recovered=executeNew?view.dispatch.steps[0].submission:null;
+ const step_id=preview.plan.items[0].step_id;
+ const inspected=await inspectStep(origin,ca,bearer,{run_id,execution_id:new_execution_id,step_id});
+ assert.equal(inspected.recovery_decision,preview.plan.items[0].decision);
+ assert.equal(inspected.completion_recorded,true);
+ assert.deepEqual(inspected.command_ref,recovered?.adjudication.command_ref??null);
+ assert.deepEqual(inspected.terminal?.record_ref??null,recovered?.terminal.record_ref??null);
  if(executeNew){
   assert.equal(recovered.state,'accepted');
   assert.equal(recovered.terminal.state.outcome,'succeeded');
@@ -964,6 +977,22 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
       assert.equal(execution.reconciliation_required,true);
       assert.equal(execution.completion,null);
       assert.equal(execution.protection,'execution_runtime_unavailable');
+      const stepId=execution.steps.find(step=>step.submission?.digest===submission.digest).plan.step_id;
+      const query={run_id:armed.run_id,execution_id:executionId,step_id:stepId};
+      const check=(input,status)=>inspectStep(second.apiOrigin,materials.ca,bearer,input,status);
+      assert.deepEqual(await check(query),{run_id:armed.run_id,execution_ref:execution.execution_ref,step_id:stepId,
+       protection:execution.protection,completion_recorded:false,reconciliation_required:true,recovery_decision:null,
+       submission_state:'accepted',command_ref:settled.reference,terminal:{record_ref:submission.terminal.record_ref,
+        outcome:'succeeded',effect_status:'verified',resource_status:submission.terminal.state.resource_status,
+        reason_code:submission.terminal.state.reason_code}});
+      await check({...query,step_id:id()},'404');
+      await check({...query,execution_id:id()},'404');
+      const handle_id=await refresh(),principal_id=issued.principal_id;
+      const prior=await seamer('localGrant',{handle_id,principal_id});
+      await seamer('replaceLocalGrant',{handle_id,request:{request_id:id(),principal_id,principal_kind:'human',
+       expected_revision:prior.revision,definition_scope:prior.definition_scope,not_before_ns:prior.not_before_ns,expires_ns:prior.expires_ns,
+       permissions:prior.permissions.filter(permission=>permission!=='run.read')}});
+      await check(query,'403');
       frames.push({event:'native-automation-target-dispatch',reference:settled.reference,grant_ref:grantRef,
        terminal:submission.terminal,receiver_reference:nativeReceiver?'native':'fixture'});
       await controller('finish');return;

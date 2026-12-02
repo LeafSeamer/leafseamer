@@ -197,7 +197,7 @@ async function initialize(input,native=null){
    publicationPolicyFactory,...(native?{supervisedReference:native.supervision,referenceSamplingAuthority:native.samplingAuthority}:
     receiverReference&&{referenceTimeProvider:receiverReferenceFixture}),
    publicApi:{...material,port:native?.resume.publicPort,binding_id:bindingId,allowedOrigins,localPermissions:firstEnrollment,localEventBindings:eventApprovals,
-    localRunApprovals:runTargets||input.scheduledAdmission===true||input.recoveryReconciliation===true,
+    localRunApprovals:runTargets||input.executionSource!=null||input.scheduledAdmission===true||input.recoveryReconciliation===true,
     localSourceSubscriptions:input.managedSubscriptions===true,localSchedules:input.scheduledAdmission===true,
     onFailure:value=>process.send?.({diagnostic:value})},authenticationProvider({scope,source,supervisedDomain}){
    const descriptor_digest=digest({scope,provider:'test Seamer process domain'});

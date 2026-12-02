@@ -503,6 +503,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
   }).immediate();
   let tick=100n,validBeforeTick=10000000000n,principalKind='human',limited=false,revokeOnWrite=false,currentInitiator=true,peerDatabase=target?.database_instance_id;
   let sourceChanged=false,transportChanged=false,expireOnCompletionWrite=false,executionGrantDenied=false,expireOnPlanWrite=false,resumeAllowed=true;
+  let executionReadAllowed=true;
   let pendingSource=null;
   const domain={clock_domain_id:id()};
   let expireOnRecoveryBinding=false;
@@ -545,6 +546,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
    publications:automationPublicationStore({db,service:{...f.identity,schema_revision},isOpen:()=>db.open}),eventAgePolicy:installed?.eventAgePolicy,
    publicationBindingsCurrentInTransaction:()=>true,
    authority:{authorizeInTransaction({operation_id,definition_id,context_id}){
+    if(operation_id==='getRun'&&!executionReadAllowed)throw Object.assign(new Error('read denied'),{code:'local_authorization_denied'});
     if(operation_id==='resumeRun'&&!resumeAllowed)throw Object.assign(new Error('resume denied'),{code:'local_authorization_denied'});
     return {operation_id,definition_id,context_id,scope,
      request_epoch:f.identity.request_epoch,actor:{...actor,principal_kind:principalKind},authorization_digest:digest(authEvidence),authentication_evidence:authEvidence};},
@@ -1397,7 +1399,24 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
           assert.equal(paused.revision,operation.committed_run_revision);
           assert.equal(slot.revision,operation.committed_slot_revision);
           assert.deepEqual(readStep(runs.getExecution(null,executionId)).submission.terminal,terminal);
-          assert.equal(runs.getExecution(null,operation.new_execution_id).execution.dispatch_eligible,false);
+          const reserved=runs.getExecution(null,operation.new_execution_id);
+          assert.equal(reserved.execution.dispatch_eligible,false);
+          const firstItem=reserved.plan.items[0];
+          const query={run_id:run.run_id,execution_id:operation.new_execution_id,step_id:firstItem.step_id};
+          const response=await httpsRead(query,'inspect-execution-step');
+          assert.equal(response.status,200);
+          const inspection=response.body.result;
+          assert.equal(inspection.recovery_decision,firstItem.decision);
+          assert.equal(inspection.protection,'recovery_reserved');
+          assert.equal(inspection.submission_state,null);assert.equal(inspection.command_ref,null);assert.equal(inspection.terminal,null);
+          assert.equal(inspection.completion_recorded,false);
+          const originalStep=await httpsRead({...query,execution_id:executionId,step_id:'first'},'inspect-execution-step');
+          assert.equal(originalStep.status,200);
+          assert.deepEqual(originalStep.body.result.command_ref,savedAdjudication.command_ref);
+          assert.deepEqual(originalStep.body.result.terminal.record_ref,terminal.record_ref);
+          executionReadAllowed=false;
+          assert.equal((await httpsRead(query,'inspect-execution-step')).status,403);
+          executionReadAllowed=true;
           tick=BigInt(previewResult.body.result.preview.window.expires_tick_ns);
           resumeAllowed=false;
           assert.deepEqual(await submit(original),accepted);

@@ -2195,6 +2195,40 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    return final.step.elapsed||remaining<=0n?0n:remaining;
   });
  }
+ function readExecution(authentication,executionId,expectedRunId=null){
+   const recovery=recoveries?.execution(executionId);
+   if(recovery){
+    need(expectedRunId===null||expectedRunId===recovery.operation.run_id,'execution_missing');
+    visibleRecovery(authentication,recovery.operation.run_id);
+    const {execution,execution_ref,plan}=recovery;
+    const started=recoveryPreparations?.start?.(recovery);
+    if(started){
+     const dispatched=recoveryDispatch&&readRecoveryDispatch(executionId);
+     const run=currentRun(proposalRun(recovery.operation.run_id));
+     const completion=dispatched?.completion??null;
+     const protection=completion||run.lifecycle==='running'?null:dispatched?.protection??(!recoveryDispatch?'recovery_dispatch_pending':
+      started.start.service_boot_id!==bootId?'recovery_restart_protected':'recovery_dispatch_inactive');
+     return {execution,execution_ref,plan,steps:started.start.steps,start:started,protection,completion,
+      ...(recoveryCommits&&{reconciliation_required:!completion&&Boolean(protection&&dispatched&&recoveryCompletionEvidence(dispatched.steps))}),
+      ...(dispatched&&{dispatch:{
+      execution_ref:dispatched.execution_ref,steps:dispatched.steps.map(({item,prepared_parameters,submission,window,elapsed})=>({step_id:item.step_id,
+       parameters_ref:prepared_parameters?.ref??null,submission,...(recoveryDispatch.writeDelay&&{delay_window:window,delay_elapsed:elapsed})}))
+     }})};
+    }
+    return {execution,execution_ref,plan,steps:[],protection:'recovery_reserved',completion:null};
+   }
+   const result=executions.read(executionId);need(result&&(expectedRunId===null||expectedRunId===result.execution.run_id),'execution_missing');
+   const run=proposalRun(result.execution.run_id);
+   authorize(authentication,'getRun',run.definition_id,null);
+   const protectedResult=delayFailures.has(executionId)?{...result,protection:'execution_runtime_unavailable'}:result;
+   if(!executionCommits)return protectedResult;
+   const completion=executionCommits.read(executionId);
+   const recovered=recoveryCommits?.forSource(executionId);
+   const recovery_completion_ref=recovered&&{...recovered.body.execution_ref,kind:'execution_commit',revision:'1',digest:recovered.digest};
+   return {...protectedResult,completion,...(recovered&&{recovery_completion_ref}),
+    reconciliation_required:!completion&&!recovered&&result.execution.activation_slot_revision!==undefined&&
+    Boolean(protectedResult.protection||result.execution.service_boot_id!==bootId)&&completionEvidence(result.steps)!==null};
+ }
  return Object.freeze({
   ...(executions?.recordScheduled&&{inspectScheduleInTransaction,isScheduleSlotBusyInTransaction(definitionId){
    need(db.inTransaction,'execution_schedule_transaction');
@@ -2278,39 +2312,25 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    }
    return item;
   }}),
-  ...(executions&&{getExecution(authentication,executionId){return writer(()=>{
-   const recovery=recoveries?.execution(executionId);
-   if(recovery){
-    visibleRecovery(authentication,recovery.operation.run_id);
-    const {execution,execution_ref,plan}=recovery;
-    const started=recoveryPreparations?.start?.(recovery);
-    if(started){
-     const dispatched=recoveryDispatch&&readRecoveryDispatch(executionId);
-     const run=currentRun(proposalRun(recovery.operation.run_id));
-     const completion=dispatched?.completion??null;
-     const protection=completion||run.lifecycle==='running'?null:dispatched?.protection??(!recoveryDispatch?'recovery_dispatch_pending':
-      started.start.service_boot_id!==bootId?'recovery_restart_protected':'recovery_dispatch_inactive');
-     return {execution,execution_ref,plan,steps:started.start.steps,start:started,protection,completion,
-      ...(recoveryCommits&&{reconciliation_required:!completion&&Boolean(protection&&dispatched&&recoveryCompletionEvidence(dispatched.steps))}),
-      ...(dispatched&&{dispatch:{
-      execution_ref:dispatched.execution_ref,steps:dispatched.steps.map(({item,prepared_parameters,submission,window,elapsed})=>({step_id:item.step_id,
-       parameters_ref:prepared_parameters?.ref??null,submission,...(recoveryDispatch.writeDelay&&{delay_window:window,delay_elapsed:elapsed})}))
-     }})};
-    }
-    return {execution,execution_ref,plan,steps:[],protection:'recovery_reserved',completion:null};
-   }
-   const result=executions.read(executionId);need(result,'execution_missing');
-   const run=proposalRun(result.execution.run_id);
-   authorize(authentication,'getRun',run.definition_id,null);
-   const protectedResult=delayFailures.has(executionId)?{...result,protection:'execution_runtime_unavailable'}:result;
-   if(!executionCommits)return protectedResult;
-   const completion=executionCommits.read(executionId);
-   const recovered=recoveryCommits?.forSource(executionId);
-   const recovery_completion_ref=recovered&&{...recovered.body.execution_ref,kind:'execution_commit',revision:'1',digest:recovered.digest};
-   return {...protectedResult,completion,...(recovered&&{recovery_completion_ref}),
-    reconciliation_required:!completion&&!recovered&&result.execution.activation_slot_revision!==undefined&&
-    Boolean(protectedResult.protection||result.execution.service_boot_id!==bootId)&&completionEvidence(result.steps)!==null};
-  });}}),
+  ...(executions&&{getExecution(authentication,executionId){return writer(()=>readExecution(authentication,executionId));},
+   inspectExecutionStep(authentication,runId,executionId,stepId){
+    for(const value of [runId,executionId,stepId])checked('LifecycleId',value);
+    return writer(()=>{
+     authorize(authentication,'getRun',proposalRun(runId).definition_id,null);
+     const view=readExecution(authentication,executionId,runId);
+     const recovery=view.execution.format==='leafseamer.recovery-execution-reservation/1';
+     const step=recovery?view.plan.items.find(item=>item.step_id===stepId):view.steps.find(item=>item.plan.step_id===stepId);
+     need(step,'execution_step_missing');
+     const submission=recovery?view.dispatch?.steps.find(item=>item.step_id===stepId)?.submission:step.submission;
+     const terminal=submission?.terminal;
+     return {run_id:runId,execution_ref:view.execution_ref,step_id:stepId,protection:view.protection??null,
+      completion_recorded:view.completion!=null,reconciliation_required:view.reconciliation_required??null,
+      recovery_decision:recovery?step.decision:null,submission_state:submission?.state??null,
+      command_ref:submission?.adjudication?.command_ref??null,terminal:terminal?{record_ref:terminal.record_ref,
+       outcome:terminal.state.outcome,effect_status:terminal.state.effect_status,resource_status:terminal.state.resource_status,
+       reason_code:terminal.state.reason_code}:null};
+    });
+   }}),
   ...(executionCommits&&{inspectRecoveryEvidence(authentication,runId,executionId){
    checked('LifecycleId',runId);checked('LifecycleId',executionId);
    return writer(()=>recoveryEvidenceInTransaction(authentication,runId,executionId).evidence);

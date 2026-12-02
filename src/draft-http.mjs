@@ -41,6 +41,7 @@ const runApprovalRequests=new Map([
  ['approve',['run_id','approval']],
  ['inspect',['run_id']],
  ['inspect-latest-trigger',['run_id']],
+ ['inspect-execution-step',['run_id','execution_id','step_id']],
  ['create-revocation-context',['ttl_ms','max_unique_requests']],
  ['revoke',['approval_id','revocation']],
  ['lookup-revocation',['approval_id','context_id','idempotency_key']],
@@ -119,7 +120,7 @@ function failure(error){
   'run_recovery_preparation_issuer'].includes(code))return [409,'REVISION_CONFLICT'];
  if(['run_preflight_expired','run_recovery_protection_expired','run_recovery_preparation_expired'].includes(code))return [409,'PREFLIGHT_EXPIRED'];
  if(code==='run_recovery_preview_reference')return [400,'INVALID_REQUEST'];
- if(code==='run_recovery_preview_missing'||code==='run_recovery_operation_missing')return [404,'NOT_FOUND'];
+ if(['run_recovery_preview_missing','run_recovery_operation_missing','execution_missing','execution_step_missing'].includes(code))return [404,'NOT_FOUND'];
  if(code==='run_recovery_preview_capacity')return [429,'CAPACITY_EXCEEDED'];
  if(code==='run_arm_preflight_ineligible'||code==='run_recovery_ineligible')return [409,'PREFLIGHT_INELIGIBLE'];
  if(code==='run_preparation_receipts_incomplete')return [409,'PREPARATION_PENDING'];
@@ -194,6 +195,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    case 'create-approval-context':return authorization.createApproveRunContext(handle,request);
    case 'approve':return runs.approve(handle,request.run_id,request.approval);
    case 'inspect':return runs.getCurrentApproval(handle,request.run_id);
+   case 'inspect-execution-step':return runs.inspectExecutionStep(handle,request.run_id,request.execution_id,request.step_id);
    case 'inspect-latest-trigger':return runs.inspectLatestTriggerDecision(handle,request.run_id);
    case 'create-revocation-context':return authorization.createRevokeRunApprovalContext(handle,request);
    case 'revoke':return runs.revokeApproval(handle,request.approval_id,request.revocation);
@@ -309,6 +311,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    if(req.url===runApprovalPath&&(armOperations.has(body.operation)&&!localRunArm||
     revocationOperations.has(body.operation)&&!runs.revokeApproval||
     body.operation==='inspect-latest-trigger'&&!runs.inspectLatestTriggerDecision||
+    body.operation==='inspect-execution-step'&&!runs.inspectExecutionStep||
     body.operation==='inspect-recovery-evidence'&&!runs.inspectRecoveryEvidence||
     body.operation==='observe-recovery-protection'&&!runs.observeRecoveryProtection||
     body.operation==='preflight-recovery'&&!runs.preflightRecovery||
