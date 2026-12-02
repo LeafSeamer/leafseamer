@@ -87,7 +87,7 @@ async function serve(options,contained,referenceSamplingAuthority,onStartupFailu
      const capture=approvalDigest===undefined?null:(await import('./linux-reference-capture.mjs')).readInstalledLinuxReferenceCapture({
       identity:input.identity,providerDigest:artifactDigest,approvalDigest});
      const result=await core.accept(input);
-     const referenceProvider=await openLinuxReferenceProvider({core:result.binding,artifactDigest,
+     const referenceProvider=await openLinuxReferenceProvider({core:result.binding,serviceRole:'seamer',artifactDigest,
       timeoutMs:policy.bootstrap_timeout_ms,assertLive:result.assertLive});
      return {...result,referenceProvider,referenceCapture:capture};
     }});
