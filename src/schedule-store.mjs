@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {canonical,digest,same} from './runtime/auth-clock-value.mjs';
 import {freeze} from './automation-expression.mjs';
 import {readImport} from './schedule-import-original.mjs';
+import {scheduleRolling} from './schedule-rolling.mjs';
 import {generateRecurrences,validStepWindow} from './schedule-recurrence.mjs';
 import {localMilliseconds,namedCalendarRef,openNamedCalendar} from './schedule-calendar.mjs';
 import {scheduleDirectory} from './schedule-directory.mjs';
@@ -62,8 +63,19 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
  const seriesEnabled=Number(service.schema_revision)>=57;
  const supportsDisplayVersions=Number(service.schema_revision)>=51;
  const admissions=Number(service.schema_revision)>=38?db.prepare('SELECT body_jcs,body_digest FROM schedule_execution_admission WHERE occurrence_id=?').raw():null;
- const clock=Number(service.schema_revision)>=37?scheduleClockStore(db,scope,bootId,admissions&&((id)=>Boolean(admissions.get(id)))):null;
+ const clock=Number(service.schema_revision)>=37?scheduleClockStore(db,scope,bootId,admissions&&((id)=>Boolean(admissions.get(id))),Number(service.schema_revision)>=58):null;
  const insertAdmission=admissions&&db.prepare('INSERT INTO schedule_execution_admission VALUES(?,?,?,?,?,?)');
+ const rolling=Number(service.schema_revision)>=58?scheduleRolling({db,scope,calendar,clock,writer,readVersion,readActivation,
+  materialize:materializeSeries,actionsFor(version){
+   const {definition_id,definition_version,definition_artifact_ref}=version.body;
+   const publication=publications.versionForRunInTransaction(definition_id,definition_version);
+   need(same(publication.result.artifact_ref,definition_artifact_ref),'artifact');
+   return actionSteps(publication);
+  }}):null;
+ function effectiveItems(version){return rolling?.enabled(version)?[...version.body.items,...rolling.pendingItems(version.ref)]:version.body.items;}
+ function advanceClock(activation,version,sample,options){
+  clock.advance(activation,{body:{items:effectiveItems(version)},ref:version.ref},sample,options);
+ }
  let cursor='';
  function writer(work){need(isOpen()&&db.open&&!db.inTransaction,'writer');return db.transaction(work).immediate();}
  function authorize(authentication,operation_id,definition_id,context_id){
@@ -140,15 +152,18 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
  }
  function prepareSeries(authentication,scheduleId,definitionId,expected,coverage,rules,context=null){
   need(id(scheduleId)&&id(definitionId)&&nullableRevision(expected),'request');
-  const base=writer(()=>{
+  const {base,cut,live}=writer(()=>{
    authorize(authentication,context?'publishSchedule':'getSchedule',definitionId,context);
    const bound=definition(scheduleId);need(!bound||bound===definitionId,'version_conflict');
    const version=expected===null?null:readVersion(scheduleId,expected);
    need(expected===null||version,'version_conflict');
    if(!context)need((readVersion(scheduleId)?.ref.revision??null)===expected,'version_conflict');
-   return version;
+   const cut=rolling?.reviewCut(scheduleId)??null;
+   return {base:version,cut,live:cut?rolling.reviewEntries(cut):[]};
   });
-  return generateRecurrences({scope,schedule_id:scheduleId,definition_id:definitionId,base,coverage,rules,calendar});
+  const preview=generateRecurrences({scope,schedule_id:scheduleId,definition_id:definitionId,base,coverage,rules,calendar,rollingAllowed:Boolean(rolling),extraPrevious:live});
+  if(cut){preview.body.rolling_cut=cut;preview.preview_digest=digest(preview.body);}
+  return preview;
  }
  function materializeSeries(scheduleId,generation,actions){
   const ruleSteps=new Map();
@@ -182,6 +197,7 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
    need(result?.ref.digest===prior[3]&&same(proof,authorize(authentication,operation,definitionId,context_id)),'integrity');
    return freeze(result);
   }
+  if(!write)return null;
   authority.assertRunCapacityInTransaction(proof);
   const result=write(proof),{revision:resultRevision,digest:resultDigest}=result.ref;
   put(db.prepare('INSERT INTO schedule_request VALUES(?,?,?,?,?,?,?)').run(key,context_id,operation,requestDigest,scheduleId,pad(resultRevision),resultDigest));
@@ -195,7 +211,8 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
   const activation=readActivation(schedule_id);
   need(activation&&same(activation.ref,activation_ref),'activation_conflict');
   const version=readVersion(schedule_id,activation.body.schedule_version_ref.revision);
-  const item=version.body.items.find(item=>item.occurrence_id===occurrence_id);
+  if(rolling?.enabled(version))need(rolling.state(version,sample).status==='ready','admission_clock');
+  const item=version.body.items.find(item=>item.occurrence_id===occurrence_id)??rolling?.lookup(version,occurrence_id);
   need(item,'admission_occurrence');
   return {activation,version,item,time:clock.admit(activation,item,sample)};
  }
@@ -213,7 +230,7 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
    same(admission.scope,scope)&&same(execution.artifact_ref,admission.artifact_ref)&&same(admission.artifact_ref,version.body.definition_artifact_ref)&&
    same(activated.ref,admission.activation_ref)&&same(activated.body.schedule_version_ref,version.ref)&&
    same(admission.schedule_version_ref,version.ref),'admission_integrity');
-  const occurrence=version.body.items.find(item=>item.occurrence_id===occurrence_id);
+  const occurrence=version.body.items.find(item=>item.occurrence_id===occurrence_id)??rolling?.lookup(version,occurrence_id);
   const window=occurrence?.step_windows.find(window=>window.step_id===step.step_id);
   need(occurrence&&admission.occurrence_plan_digest===digest(occurrence)&&window&&
    window.action_binding_id===step.payload.binding.action_binding_ref.id,'admission_step_window');
@@ -222,6 +239,16 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
   return freeze({admission,step_window:window,window_index});
  }
  return Object.freeze({
+  ...(rolling&&{getGeneration(authentication,{schedule_id,version,generation_id}){
+   need(id(schedule_id)&&revision(version)&&id(generation_id),'request');
+   return writer(()=>{
+    const bound=definition(schedule_id);need(bound,'missing');
+    const proof=authorize(authentication,'getSchedule',bound,null);
+    const generation=rolling.generation(schedule_id,version,generation_id);need(generation,'missing');
+    need(same(proof,authorize(authentication,'getSchedule',bound,null)),'authorization_changed');
+    return freeze(generation);
+   });
+  }}),
   ...(seriesEnabled&&{previewRecurrences(authentication,{schedule_id,definition_id,expected_version,coverage,rules}){
    return prepareSeries(authentication,schedule_id,definition_id,expected_version,coverage,rules);
   }}),
@@ -295,7 +322,9 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
    const text=canonical(body),checksum=digest(body);
    need(Buffer.byteLength(text)<=8192,'admission_capacity');
    return Object.freeze({body,text,checksum,sealInTransaction(){
-    const current=clock.admit(activation,item,readClock());
+    const sample=readClock();
+    if(rolling?.enabled(version))need(rolling.state(version,sample).status==='ready','admission_clock');
+    const current=clock.admit(activation,item,sample);
     need(BigInt(current.clock.tick_ns)>=BigInt(body.clock.tick_ns)&&same(current.boundary_ref,body.boundary_ref)&&
      same(current.reference_binding,body.reference_binding),'admission_clock_changed');
     put(insertAdmission.run(occurrence_id,execution_id,schedule_id,pad(activation.ref.revision),text,checksum));
@@ -303,18 +332,26 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
   }}),
   ...(clock&&{reconcileClock(readClock,isBusy=null,{collectDue=false}={}){
    need(typeof readClock==='function','clock_reader');
+   const rows=writer(()=>db.prepare('SELECT DISTINCT schedule_id FROM schedule_activation WHERE schedule_id>? ORDER BY schedule_id COLLATE BINARY LIMIT 8').pluck().all(cursor));
+   if(rolling)for(const id of rows){
+    try{rolling.extend(id,readClock);}
+    catch(error){
+     if(!['schedule_capacity','schedule_calendar_range','schedule_generation_capacity'].includes(error?.code))throw error;
+    }
+   }
    const result=writer(()=>{
     const due=[];
-    const rows=db.prepare('SELECT DISTINCT schedule_id FROM schedule_activation WHERE schedule_id>? ORDER BY schedule_id COLLATE BINARY LIMIT 8').pluck().all(cursor);
     for(const id of rows){
      const activation=readActivation(id),version=readVersion(id,activation.body.schedule_version_ref.revision);
-     if(!version.body.items.length)continue;
+     const items=effectiveItems(version);if(!items.length)continue;
      const sample=readClock();
-     clock.advance(activation,version,sample);
+     const ready=!rolling?.enabled(version)||rolling.state(version,sample).status==='ready';
+     clock.advance(activation,{ref:version.ref,body:{items}},sample,{coverageReady:ready});
+     if(!ready)continue;
      const {definition_id,definition_version,definition_artifact_ref}=version.body;
      const busy=admissions&&sample&&isBusy?.(definition_id);
      if(admissions&&sample&&(busy||collectDue)){
-      for(const item of version.body.items){
+      for(const item of items){
        if(admissions.get(item.occurrence_id))continue;
        const time=openWindow(activation,item,sample);
        if(!time)continue;
@@ -340,6 +377,8 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
    let generation;
    if(recurring){
     need(fields(input.recurrence,'coverage,preview_digest,rules')&&fields(input.context,'context_id,idempotency_key')&&id(input.context.context_id),'request');
+    const replay=writer(()=>request(authentication,scheduleId,input,'publishSchedule',input.definition_id,null));
+    if(replay)return replay;
     const preview=prepareSeries(authentication,scheduleId,input.definition_id,input.expected_version,input.recurrence.coverage,input.recurrence.rules,input.context.context_id);
     need(preview.preview_digest===input.recurrence.preview_digest,'version_conflict');
     generation=preview.body;
@@ -353,6 +392,10 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
     if(withDisplay)need(draft&&draft.body.definition_id===input.definition_id&&same(draft.ref,input.display_draft_ref),'version_conflict');
     else need(!prior?.body.display_draft_ref,'version_conflict');
     need(!prior?.body.recurrence||generation,'version_conflict');
+    if(rolling){
+     const cut=rolling.reviewCut(scheduleId);
+     need(same(cut,generation?.rolling_cut??null)&&(!cut||generation.coverage.through_date>=cut.covered_through),'version_conflict');
+    }
     if(generation&&prior?.body.recurrence){
      const floor=prior.body.recurrence.coverage;
      need(generation.coverage.from_date>=floor.from_date&&generation.coverage.through_date>=floor.through_date,'version_conflict');
@@ -391,14 +434,18 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
     const version=readVersion(scheduleId,input.schedule_version_ref.revision),prior=readActivation(scheduleId);
     need((prior?.body.revision??null)===input.expected_revision,'activation_conflict');
     need(version&&same(version.ref,input.schedule_version_ref),'version');
+    if(rolling&&prior&&!same(prior.body.schedule_version_ref,version.ref)){
+     const cut=rolling.reviewCut(scheduleId);
+     need(!cut||same(cut,version.body.recurrence?.rolling_cut),'activation_conflict');
+    }
     const sample=clock&&readClock?readClock():null;
-    if(clock&&prior)clock.advance(prior,readVersion(scheduleId,prior.body.schedule_version_ref.revision),sample,{replacing:true});
+    if(clock&&prior)advanceClock(prior,readVersion(scheduleId,prior.body.schedule_version_ref.revision),sample,{replacing:true});
     const body={format:'leafseamer.schedule-activation/1',scope,activation_id:randomUUID(),schedule_id:scheduleId,revision:next(prior?.body.revision),
      schedule_version_ref:version.ref,prior_ref:prior?.ref??null,authorization:proof};
     const checksum=digest(body);
     put(db.prepare('INSERT INTO schedule_activation VALUES(?,?,?,?,?)').run(scheduleId,pad(body.revision),pad(version.ref.revision),canonical(body),checksum));
     const activation={body,ref:ref(body.activation_id,body.revision,checksum)};
-    if(clock&&sample)clock.advance(activation,version,sample);
+    if(clock&&sample)advanceClock(activation,version,sample,{coverageReady:!rolling?.enabled(version)||rolling.state(version,sample).status==='ready'});
     return activation;
    }));
   },
@@ -411,12 +458,16 @@ export function scheduleStore({db,service,activeImports,bootId,isOpen,authority,
     need(result.version,'missing');
     const canInspect=admissions&&readClock&&inspect&&same(result.activation?.body.schedule_version_ref,result.version.ref);
     let sample;
-    if(clock)result.occurrences=result.version.body.items.map(item=>{
+    if(rolling?.enabled(result.version)){
+     const {latest,evidence,...progress}=rolling.state(result.version,readClock?.());
+     result.rolling={...progress,latest_generation_id:latest?.generation_id??null};
+    }
+    if(clock)result.occurrences=effectiveItems(result.version).map(item=>{
      const {occurrence_id}=item;
      const row=admissions?.get(occurrence_id);
      if(row)return {occurrence_id,state:'accepted',admission:original(...row)};
      const status={occurrence_id,...clock.status(occurrence_id)};
-     if(!canInspect||status.state!=='tracking')return status;
+     if(!canInspect||result.rolling&&result.rolling.status!=='ready'||status.state!=='tracking')return status;
      if(sample===undefined)sample=readClock()??null;
      const time=sample&&openWindow(result.activation,item,sample);
      if(!time)return status;

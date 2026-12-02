@@ -22,7 +22,17 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assertCurrentInTransaction(){return digest(material.snapshot);}}});
  const f=clockFixture(store.authenticationClock.scope,null,{sampleWindowPolicy:'authentication-clock-sample/2'});
  const clock=startAuthenticationClock(f.source,store.authenticationClock,f.provider,{schedule:false});
- let app,expectedView,restoredDraft,cancelled,namedVersion,seriesVersion;
+ let app,expectedView,restoredDraft,cancelled,namedVersion,seriesVersion,rollingSample=null,historyId;
+ const domain={clock_domain_id:'clock_'+'1'.repeat(64),descriptor_digest:digest('calendar clock')};
+ function reference(boot,utc){
+  const upper=BigInt(Date.parse(utc))*1000000n,tick=upper-1700000000000000000n;
+  const binding={domain:{...domain,...first.scope}},anchor={binding,anchor_tick_ns:String(tick),exchange_start_tick_ns:String(tick),
+   utc_at_anchor:{lower_ns:String(upper-10n),upper_ns:String(upper)}};
+  return {clock:{tick_ns:String(tick),domain},reference:{service_boot_id:boot,valid_before_tick_ns:String(tick+172800000000000n),
+   state:{binding,status:'qualified'},bundle:{anchor,bundle_id:'calendar',bundle_digest:digest(anchor),
+   profile:{elapsed_error_ppm:'0',span_quantization_ns:'1'},policy:{max_half_width_ns:'1000',max_anchor_age_ns:'172800000000000',
+   max_exchange_age_ns:'172800000000000',max_upstream_age_ns:'172800000000000'},error:{upstream_age_upper_at_m1_ns:'0'}}}};
+ }
  try{
   const session=id(),stamp=ns=>new Date(Number(ns/1000000n)).toISOString(),now=clock.current();
   const handle={issuer_service_id:issuer.service_id,token_binding_digest:digest(id()),snapshot:{...issuer,
@@ -52,7 +62,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   const publication=await store.publications.publish(handle,definition.definition_id,{context:{context_id:context.context_id,idempotency_key:id()},
    expected_draft_revision:definition.revision,expected_content_digest:definition.content_digest,expected_selection_digest:definition.selection_digest});
   app=await startDraftHttp({cert:certs.leaves[0].cert,key:certs.leaves[0].key,bindingId:id(),service:store.identity,
-   bootId:store.serviceBootId,receiver,authorization:auth,drafts:store.drafts,localSchedules:store.schedules});
+   bootId:store.serviceBootId,receiver,authorization:auth,drafts:store.drafts,localSchedules:store.schedules,scheduleClock:()=>rollingSample});
   async function post(operation,request,status=200,token=full){
    const bytes=Buffer.from(canonical({operation,request}));
    const reply=await new Promise((resolve,reject)=>{
@@ -268,7 +278,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   assert.equal(firstSeries.body.items.length,2);
   assert.deepEqual(firstSeries.body.recurrence,firstGen.body);
   const changedRule={...rule,slots:[{slot_id:'night',local_time:'03:30:00.000'}]};
-  const secondGen=await pre([changedRule],'1');
+  const secondGen=await pre([changedRule],'1',{...coverage,rolling_days:3});
   assert.deepEqual(secondGen.body.changes.changed,firstGen.body.entries.map(entry=>entry.logical_key_digest));
   assert.deepEqual(secondGen.body.entries.map(e=>e.state),['scheduled','exception','scheduled','scheduled']);
   assert.deepEqual(secondGen.body.previous_entries,firstGen.body.entries);
@@ -287,6 +297,29 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   const activeSeries=await post('get',{schedule_id:seriesTarget.schedule_id,version:null});
   assert.deepEqual(activeSeries.activation.body.schedule_version_ref,seriesVersion.ref);
   assert.deepEqual(activeSeries.occurrences.map(o=>o.occurrence_id),seriesVersion.body.items.map(i=>i.occurrence_id));
+  assert.equal(activeSeries.rolling.status,'awaiting_reference');
+  const view=()=>post('get',{schedule_id:seriesTarget.schedule_id,version:null});
+  const scan=()=>store.schedules.reconcileClock(()=>rollingSample,null,{collectDue:true});
+  const checked=await pre([changedRule],'2',{...coverage,through_date:'2027-03-20',rolling_days:3});
+  scan();assert.equal((await view()).rolling.latest_generation_id,null);
+  rollingSample=reference(store.serviceBootId,'2027-03-15T12:00:00Z');
+  assert.deepEqual(scan(),[]);
+  assert.equal((await view()).rolling.status,'insufficient_coverage');
+  await post('publish',requestSeries(checked,'2'),409);
+  scan();scan();
+  const extended=await view();
+  assert.equal(extended.rolling.covered_through,'2027-03-18');assert.equal(extended.rolling.status,'ready');
+  assert.deepEqual(extended.version,seriesVersion);assert.deepEqual(extended.activation,activeSeries.activation);
+  const receipt=async generation_id=>post('get-generation',{schedule_id:seriesTarget.schedule_id,version:'2',generation_id});
+  const recent=await receipt(extended.rolling.latest_generation_id);
+  assert.equal(recent.body.state,'generated');assert.equal(recent.items[0].generation_id,recent.body.generation_id);
+  assert.deepEqual(recent.body.calendar_profile_ref,seriesVersion.body.calendar_profile_ref);
+  const firstExtension=await receipt((await receipt(recent.body.prior_generation_id)).body.prior_generation_id);
+  assert.equal(firstExtension.body.from_date,'2027-03-16');
+  assert.deepEqual(firstExtension.body.item_refs,[{id:firstExtension.items[0].occurrence_id,digest:digest(firstExtension.items[0])}]);
+  historyId=firstExtension.body.generation_id;
+  rollingSample=reference(store.serviceBootId,'2027-03-16T07:30:00.001Z');
+  assert.deepEqual(scan().map(x=>x.occurrence_id),[firstExtension.items[0].occurrence_id]);
   if(exerciseCancellation)await exerciseCancellation(async (pollFile,waitForProvider)=>{
    await post('create-context',{operation_id:'cancelScheduleImport',ttl_ms:60000,max_unique_requests:1},403,restricted);
    const context_id=await newContext('cancelScheduleImport');
@@ -317,7 +350,7 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
  }finally{await app?.close();clock.stop();store.close();}
  const db=new Database(path.join(directory,'seamer.sqlite'),{readonly:true});
  try{
-  for(const [table,count] of Object.entries({schedule_version:4,schedule_activation:2,schedule_occurrence:5,schedule_execution_admission:0}))
+  for(const [table,count] of Object.entries({schedule_version:4,schedule_activation:2,schedule_occurrence:9,schedule_execution_admission:0}))
    assert.equal(db.prepare('SELECT count(*) FROM '+table).pluck().get(),count,table);
   assert.equal(db.prepare('SELECT count(*) FROM schedule_display_draft').pluck().get(),10);
  }finally{db.close();}
@@ -326,7 +359,23 @@ export async function reviewImportedRows(directory,identity,{first,changed,empty
   return {scope,operation_id,definition_id,context_id,request_epoch:identity.request_epoch};
  }}});
  try{
-  assert.deepEqual(reopened.schedules.get(null,seriesVersion.ref.id,null).version,seriesVersion);
+  const serviceBoot=reopened.serviceBootId,ref=reference(serviceBoot,'2027-06-01T12:00:00Z');
+  const runScan=()=>reopened.schedules.reconcileClock(()=>ref,null,{collectDue:true});
+  const get=()=>reopened.schedules.get(null,seriesVersion.ref.id,null,{readClock:()=>ref});
+  assert.deepEqual(get().version,seriesVersion);
+  assert.equal(get().rolling.covered_through,'2027-03-19');
+  assert.deepEqual(runScan(),[]);
+  const afterRestart=get().rolling;
+  assert.equal(afterRestart.covered_through,'2027-05-29');
+  const receipt=reopened.schedules.getGeneration(null,{schedule_id:seriesVersion.ref.id,version:'2',generation_id:afterRestart.latest_generation_id});
+  assert.equal(receipt.body.state,'missed_range');assert.equal(receipt.body.from_date,'2027-03-20');assert.deepEqual(receipt.items,[]);
+  for(let i=0;i<6;i++)assert.deepEqual(runScan(),[]);
+  assert.equal(get().rolling.covered_through,'2027-06-04');assert.equal(get().rolling.status,'ready');
+  const original=reopened.schedules.getGeneration(null,{schedule_id:seriesVersion.ref.id,version:'2',generation_id:historyId});
+  assert.equal(original.items[0].nominal_utc,'2027-03-16T07:30:00.000Z');
+  const head=get().rolling.latest_generation_id;
+  reopened.schedules.reconcileClock(()=>reference(serviceBoot,'2027-03-16T07:30:00Z'));
+  assert.equal(get().rolling.latest_generation_id,head);
   assert.deepEqual(reopened.schedules.get(null,expectedView.schedule_id,'2').version,namedVersion);
   assert.deepEqual(reopened.schedules.getDisplayVersion(null,expectedView.schedule_id,'1'),expectedView);
   assert.deepEqual(reopened.schedules.getDisplayDraft(null,{schedule_id:expectedView.schedule_id,definition_id:expectedView.definition_id,version:null}),restoredDraft);

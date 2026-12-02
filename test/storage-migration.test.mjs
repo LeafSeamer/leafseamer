@@ -495,7 +495,7 @@ test('Schema 48 恢复完成通知迁移原子增加回执并保留历史',t=>{
  inspect(dir,db=>assert.deepEqual(db.pragma('foreign_key_check'),[]));
 });
 for(const [version,tables] of [[49,['schedule_import_source','schedule_import_request','schedule_import_result']],
- [50,['schedule_display_diff','schedule_display_draft','schedule_display_request']],[51,[]],[52,[]],[53,[]],[54,['schedule_catalog_entry','schedule_catalog_draft_source']],[55,['schedule_import_cancellation']],[56,[]],[57,['schedule_series_identity']]]){
+ [50,['schedule_display_diff','schedule_display_draft','schedule_display_request']],[51,[]],[52,[]],[53,[]],[54,['schedule_catalog_entry','schedule_catalog_draft_source']],[55,['schedule_import_cancellation']],[56,[]],[57,['schedule_series_identity']],[58,['schedule_generation','schedule_generation_item','schedule_generation_pending','schedule_generation_missed']]]){
 test(`Schema ${version} 排期迁移在冲突时回滚，成功后保留原有草稿、绑定和迁移记录`,t=>{
  const {dir,identity}=seeded(t);migrateStorage(dir,String(version-1));
  const before=allOriginals(dir),history=originals(dir).schema_migration;
@@ -519,7 +519,8 @@ test(`Schema ${version} 排期迁移在冲突时回滚，成功后保留原有�
  inspect(dir,db=>{
   const afterTriggers=new Map(triggers(db));
   for(const [name,sql] of existing){
-   if(version===57&&['schedule_version_parent','schedule_version_calendar'].includes(name))assert.match(afterTriggers.get(name),/schedule-version\/3/);
+   if(version===58&&name==='schedule_execution_admission_binding')assert.match(afterTriggers.get(name),/schedule_generation_item/);
+   else if(version===57&&['schedule_version_parent','schedule_version_calendar'].includes(name))assert.match(afterTriggers.get(name),/schedule-version\/3/);
    else if(version===51&&name==='schedule_version_parent')assert.match(afterTriggers.get(name),/schedule_display_draft/);
    else if(version===53&&name==='schedule_display_request_parent')assert.match(afterTriggers.get(name),/applyDisplayRollback/);
    else assert.equal(afterTriggers.get(name),sql,name);

@@ -51,7 +51,7 @@ test('安装命令将 Sheets 单次响应持久化并经人员审阅发布展示
   range:"'節目''表'!A1:C100",majorDimension:'ROWS',values:[header,...rows]}]});};
  await run(['migrate-storage','--to-revision','51']);
  assert.equal((await load(randomUUID(),1)).error,'schedule_import_migration_required');
- await run(['migrate-storage','--to-revision','57']);
+ await run(['migrate-storage','--to-revision','58']);
  setRows([['首场','a','09:30'],['第二场','b']]);
  const first=await load();assert.equal(first.capture.coherence,'single_response');
  assert.equal(Buffer.from(first.capture.response_base64,'base64').toString(),payload);

@@ -49,8 +49,9 @@ function matchesPattern(pattern,interval,anchor){
  }
 }
 
-export function generateRecurrences({scope,schedule_id,definition_id,base,coverage,rules,calendar}){
- requireValue(shape(coverage,'from_date,through_date')&&Array.isArray(rules)&&rules.length<=32);
+export function generateRecurrences({scope,schedule_id,definition_id,base,coverage,rules,calendar,rollingAllowed=false,extraPrevious=[]}){
+ const rolling=rollingAllowed&&shape(coverage,'from_date,rolling_days,through_date')&&integer(coverage.rolling_days,3,30);
+ requireValue((shape(coverage,'from_date,through_date')||rolling)&&Array.isArray(rules)&&rules.length<=32&&(!rolling||rules.length>0));
  const from=dateMs(coverage.from_date),through=dateMs(coverage.through_date);
  requireValue(through>=from&&through-from<366*dayMs,'schedule_recurrence_horizon');
  const entries=[],items=new Set(),seriesIds=new Set();
@@ -93,7 +94,7 @@ export function generateRecurrences({scope,schedule_id,definition_id,base,covera
    }
   }
  }
- const previous=new Map((base?.body.recurrence?.entries??[]).map(e=>[e.logical_key_digest,e]));
+ const previous=new Map([...(base?.body.recurrence?.entries??[]),...extraPrevious].map(e=>[e.logical_key_digest,e]));
  const changes={added:[],removed:[],changed:[],retained:[]},previous_entries=[],times=new Map();
  for(const entry of entries){
   const key=entry.logical_key_digest,old=previous.get(key);

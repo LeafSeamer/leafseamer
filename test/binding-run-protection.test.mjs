@@ -423,6 +423,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
  ['来源失步后查回成功终态只作历史证据','31',null,'validated','terminal_after_protection'],
  ['R5 规则提交并释放活动执行，下一事件可受理','32',null,'validated','r5_rule'],
  ['排期与事件共享空闲活动槽，受理与版本绑定同事务','38',null,'validated','r5_schedule'],
+ ['滚动生成场次经运行批准写入准入并读取步骤窗口','58',null,'validated','r5_schedule_rolling'],
  ['Schema 39 paired schedule runtime','39',null,'validated','r5_scheduled_runtime'],
  ['定时执行跨启动域保持保护并保留原活动槽','39',null,'validated','r5_scheduled_restart'],
  ['R5 状态机原子提交目标状态，后续按新状态匹配','32',null,'validated','r5_state'],
@@ -450,7 +451,8 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
  const r5Optional=commandCase==='r5_optional'||r5MissingRelease;
  const r5GrantRevoked=commandCase==='r5_grant_revoked',r5Protected=r5Rollback||r5GrantRevoked;
  const scheduledRestart=commandCase==='r5_scheduled_restart';
- const scheduledRuntime=scheduledRestart||commandCase==='r5_scheduled_runtime',scheduleCase=scheduledRuntime||commandCase==='r5_schedule';
+ const rollingSchedule=commandCase==='r5_schedule_rolling';
+ const scheduledRuntime=rollingSchedule||scheduledRestart||commandCase==='r5_scheduled_runtime',scheduleCase=scheduledRuntime||commandCase==='r5_schedule';
  const stateMachine=['r5_state','r5_notification'].includes(commandCase)||r5Protected||settling;
  const withAnchors=Number(schema_revision)>=26,omitReady=label==='提交后就绪失败保持保护';
  const triggerBinding=inputFor(registration),limits={event_age_limits:[{authority_id:triggerBinding.authority_id,registration_ref:triggerBinding.registration_ref,
@@ -1873,6 +1875,16 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
           steps:[{step_id:'first',role:'on_air',start_offset_ms:0,latest_start_offset_ms:1500}]};
          const input={context:context(),definition_id:draft.definition_id,definition_version:published.definition_version,
           expected_artifact_ref:published.artifact_ref,expected_version:null,items:[item,{...item,item_id:'overlap'}]};
+         if(rollingSchedule){
+          const yesterday=new Date(sampledAt-86400000).toISOString().slice(0,10);
+          const coverage={from_date:yesterday,through_date:yesterday,rolling_days:3};
+          const rules=[{item_id:item.item_id,series_id:'programme-series',anchor_date:yesterday,end_date:null,interval:1,
+           pattern:{frequency:'daily'},time_zone:'Etc/UTC',overlap:'later',slots:[{slot_id:'show',local_time:item.local_start.slice(11)}],
+           exception_dates:[yesterday],steps:item.steps}];
+          const preview=schedules.previewRecurrences(null,{schedule_id:scheduleId,definition_id:draft.definition_id,expected_version:null,coverage,rules});
+          input.items=[];
+          input.recurrence={coverage,rules,preview_digest:preview.preview_digest};
+         }
          const version=schedules.publish(null,scheduleId,input);
          const runtimeSample=scheduledRuntime?verified.executionSample():null,tickBase=runtimeSample?BigInt(runtimeSample.tick_ns):0n;
          const tick=offset=>String(tickBase+BigInt(offset));
@@ -1885,6 +1897,29 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
            error:{upstream_age_upper_at_m1_ns:'0'}}};
          const sample=offset=>({clock:{tick_ns:tick(offset),domain:clockDomain},reference});
          const activation=schedules.activate(null,scheduleId,{context:context(),expected_revision:null,schedule_version_ref:version.ref},()=>sample('500'));
+         if(rollingSchedule){
+          assert.deepEqual(version.body.items,[]);
+          for(let i=0;i<4;i++)schedules.reconcileClock(()=>sample('500'));
+          const clock=()=>sample('1020');
+          verified.advanceReceiver(1020n);
+          const due=schedules.reconcileClock(clock,null,{collectDue:true});
+          assert.equal(due.length,1);
+          const {occurrence_id}=due[0];
+          const source={schedule_id:scheduleId,occurrence_id,activation_ref:activation.ref,run_id:run.run_id};
+          const saved=await runs.admitScheduledOccurrence(source,clock,verified.executionSample);
+          const execution=runs.getExecution(null,saved.execution_ref.object_id);
+          assert.equal(execution.admission.occurrence_id,occurrence_id);
+          assert.deepEqual(execution.admission.schedule_version_ref,version.ref);
+          const row=db.prepare('SELECT generation_id FROM schedule_generation_item WHERE occurrence_id=?').get(occurrence_id);
+          const receipt=schedules.getGeneration(null,{schedule_id:scheduleId,version:'1',generation_id:row.generation_id});
+          const item=receipt.items.find(i=>i.occurrence_id===occurrence_id);
+          assert.equal(digest(item),saved.admission.occurrence_plan_digest);
+          const original=db.transaction(()=>schedules.readActionScheduleInTransaction(execution.execution,execution.steps[0].plan))();
+          assert.deepEqual(original.step_window,item.step_windows[0]);
+          assert.equal(db.prepare('SELECT count(*) FROM schedule_generation_pending WHERE occurrence_id=?').pluck().get(occurrence_id),0);
+          assert.deepEqual(schedules.reconcileClock(clock,null,{collectDue:true}),[]);
+          return;
+         }
          let occurrence=version.body.items[0];
          const source={schedule_id:scheduleId,occurrence_id:occurrence.occurrence_id,activation_ref:activation.ref,run_id:run.run_id};
          const admit=(readClock=()=>sample('1020'),fixed=source)=>runs.admitScheduledOccurrence(fixed,readClock,scheduledRuntime?verified.executionSample:undefined);

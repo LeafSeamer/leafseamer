@@ -42,7 +42,12 @@ function qualify(sample,scope,boot){
   bundle_ref:reference(bundle.bundle_id,bundle.bundle_digest)};
 }
 
-export function scheduleClockStore(db,scope,boot,wasAdmitted){
+export function scheduleClockStore(db,scope,boot,wasAdmitted,rolling=false){
+ const historical=rolling&&db.prepare(`SELECT 1 FROM schedule_generation_missed WHERE schedule_id=? AND item_id=? AND series_id=? AND slot_id=?
+  AND from_date<=? AND through_date>=? LIMIT 1`);
+ function missedRange(key){
+  return key&&historical&&historical.get(key.schedule_id,key.item_id,key.series_id,key.slot_id,key.original_local_date,key.original_local_date);
+ }
  function clockRecord(occurrence){
   const row=db.prepare(`SELECT activation_revision,body_jcs,body_digest,window_enter_tick,observed_tick,qualified_before_tick,fault
    FROM schedule_occurrence_clock WHERE occurrence_id=? ORDER BY activation_revision DESC LIMIT 1`).raw().get(occurrence);
@@ -68,7 +73,11 @@ export function scheduleClockStore(db,scope,boot,wasAdmitted){
   });
  }
  return Object.freeze({
-  advance(activation,version,sample,{replacing=false}={}){
+  coverageTime(sample){
+   const proof=qualify(sample,scope,boot);
+   return proof?{lower_utc_ns:String(proof.lower),upper_utc_ns:String(proof.upper),bundle_ref:proof.bundle_ref,clock:sample.clock}:null;
+  },
+  advance(activation,version,sample,{replacing=false,coverageReady=true}={}){
    need(db.inTransaction&&same(activation.body.schedule_version_ref,version.ref));
    const proof=qualify(sample,scope,boot),clock=sample?.clock??null;
    const revision=pad(activation.ref.revision),now=clock?BigInt(clock.tick_ns):null;
@@ -80,6 +89,7 @@ export function scheduleClockStore(db,scope,boot,wasAdmitted){
     need(!replacing||proof,'schedule_replacement_reference');
     const prior=clockRecord(item.occurrence_id),step=firstWindow(item);
     const stop=(state,reason)=>finalize(item,activation,step,prior,clock,state,reason);
+    if(missedRange(item.recurrence_key)){stop('missed','unmaterialized_past_range');continue;}
     if(prior&&(!clock||prior.body.service_boot_id!==boot||!same(prior.body.domain,clock.domain)||now<prior.observed)){
      stop('blocked','clock_domain_unavailable');continue;
     }
@@ -93,6 +103,7 @@ export function scheduleClockStore(db,scope,boot,wasAdmitted){
      continue;
     }
     const enter=minimum(proof.firstAt(start),maxTick);
+    if(!coverageReady&&proof.upper>=start){stop('blocked','schedule_coverage_insufficient');continue;}
     if(prior?.revision===revision){
      if(proof.lower>=end){stop('missed','step_window_elapsed');continue;}
      const fixed=minimum(prior.enter,enter);
@@ -118,7 +129,7 @@ export function scheduleClockStore(db,scope,boot,wasAdmitted){
    const {occurrence_id}=item,prior=clockRecord(occurrence_id),step=firstWindow(item);
    const step_window_ref=reference(step.step_window_id,step.step_window_digest);
    const proof=qualify(sample,scope,boot);
-   need(proof&&prior&&!prior.fault&&same(prior.body.activation_ref,activation.ref)&&prior.body.service_boot_id===boot&&
+   need(!missedRange(item.recurrence_key)&&proof&&prior&&!prior.fault&&same(prior.body.activation_ref,activation.ref)&&prior.body.service_boot_id===boot&&
     same(prior.body.domain,sample.clock.domain)&&same(prior.body.step_window_ref,step_window_ref)&&
     !db.prepare('SELECT 1 FROM schedule_occurrence_stop WHERE occurrence_id=?').pluck().get(occurrence_id),'schedule_admission_clock');
    const now=BigInt(sample.clock.tick_ns);

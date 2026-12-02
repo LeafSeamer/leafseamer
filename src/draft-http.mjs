@@ -15,6 +15,7 @@ const sourceSubscriptionPath='/auth/local-source-subscriptions/v1';
 const runApprovalPath='/auth/local-run-approvals/v1';
 const schedulePath='/auth/local-schedules/v1';
 const scheduleRequests=new Map([
+ ['get-generation',['schedule_id','version','generation_id']],
  ['preview-recurrences',['schedule_id','definition_id','expected_version','coverage','rules']],
  ['resolve-local-time',['definition_id','local_start','time_zone']],
  ['cancel-import',['import_id','source_ref','context']],
@@ -228,6 +229,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
  }
  function manageSchedule(handle,{operation,request}){
   switch(operation){
+   case 'get-generation':return localSchedules.getGeneration(handle,request);
    case 'preview-recurrences':return localSchedules.previewRecurrences(handle,request);
    case 'resolve-local-time':return localSchedules.resolveLocalTime(handle,request);
    case 'cancel-import':return localSchedules.cancelImport(handle,request);
@@ -288,6 +290,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
      const names=scheduleRequests.get(body.operation);if(!names)fail('local_authorization_request');
      if(body.operation.includes('display-')&&!localSchedules.previewDisplayImport){empty(res,404);return;}
      if(body.operation.endsWith('-display-rollback')&&!localSchedules.previewDisplayRollback){empty(res,404);return;}
+     if(body.operation==='get-generation'&&!localSchedules.getGeneration){empty(res,404);return;}
      if(body.operation==='preview-recurrences'&&!localSchedules.previewRecurrences){empty(res,404);return;}
      if(body.operation==='resolve-local-time'&&!localSchedules.resolveLocalTime){empty(res,404);return;}
      if(body.operation==='cancel-import'&&!localSchedules.cancelImport){empty(res,404);return;}
