@@ -45,6 +45,12 @@ test('当前订阅在查询中关断时撤下原代际，预检报告不可用�
 test('恢复等待期间本地投影失效不发送，已附着后的失效关闭新连接',async()=>{
  for(const phase of ['query','send','return']){const f=fixture();f.confirm();let sent=0,closed=0;if(phase==='query')f.state.beforeGet=()=>{f.state.valid=false;};f.client.attach=async(_binding,_view,options)=>{if(phase==='send')f.state.valid=false;options.beforeSend();sent++;if(phase==='return')f.state.valid=false;return {close(){closed++;}};};await assert.rejects(f.api.resume('binding','apply'));assert.equal(sent,phase==='return'?1:0);assert.equal(closed,phase==='return'?1:0);}
 });
+test('发布端已换代时恢复拒绝替换，即使本机仍持有上一代回执',async()=>{
+ const f=fixture();f.confirm();
+ f.state.view={...f.state.view,binding:{...f.state.view.binding,connection_generation:'2'}};
+ f.client.attach=()=>assert.fail('不能替换未选择的连接');
+ await assert.rejects(f.api.resume('binding','apply',{replace_existing:true,expectedGeneration:'1'}),{code:'snapshot_confirmation_generation'});
+});
 test('仅已提交且发送时仍有效的回执可确认；编码等待期间失效不发送',async()=>{
  const f=fixture();f.state.committed=false;await assert.rejects(f.api.send('binding',{},{}));assert.equal(f.state.sent,0);f.state.committed=true;f.state.beforeSend=()=>{f.state.valid=false;};await assert.rejects(f.api.send('binding',{},{}));assert.equal(f.state.sent,0);
  const g=fixture();assert.deepEqual(await g.api.send('binding',{},{}),{state:'sent',apply_id:'apply'});assert.equal(g.state.sent,1);

@@ -64,9 +64,11 @@ export function createPeerSnapshotConfirmation({ingest,receiver,client,reconcile
  }
  return Object.freeze({query,prepareSourceTransport,...(reconcile?.prepareAge&&{prepareEventAge(input){
   return reconcile.prepareAge(input,{readSourceInTransaction:ingest.sourceStateInTransaction,prepareSourceTransport});
- }}),async resume(bindingId,applyId,{assertCurrent=()=>{},...options}={}){
+ }}),async resume(bindingId,applyId,{assertCurrent=()=>{},expectedGeneration,...options}={}){
   const receipt=ingest.confirmationReceipt(applyId),current=()=>{assertCurrent();need(same(ingest.confirmationReceipt(applyId),receipt),'changed');};
-  const {view}=await client.get(bindingId,receipt.delivery_binding.subscription_id);current();const resume=confirmed(view,receipt);
+  const {view}=await client.get(bindingId,receipt.delivery_binding.subscription_id);current();
+  if(expectedGeneration!==undefined)need(view.binding.connection_generation===expectedGeneration,'generation');
+  const resume=confirmed(view,receipt);
   const connection=await client.attach(bindingId,view,{...options,resume,beforeSend:current,onReconcile:onReconcile(bindingId,receipt)});
   try{current();const attached=bound(bindingId,connection,receipt);if(reconcile&&clock)retain(bindingId,connection,receipt,attached);return connection;}catch(error){connection.close();throw error;}
  },async send(bindingId,connection,handle,assertCurrent=()=>{}){const receipt=ingest.lookup(handle),attached=bound(bindingId,connection,receipt);

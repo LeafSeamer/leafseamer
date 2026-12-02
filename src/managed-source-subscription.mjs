@@ -12,8 +12,9 @@ export function manageSourceSubscriptions({bindingId,client,receiver,ingest,conf
   if(view?.owner?.consumer_id!==request.consumer_id||view.purpose!=='canonical_trigger'||!same(view.scope,request.scope))
    fail('managed_subscription_binding');
  }
- function status(state,subscription,applyId=null,transportReady=false){
-  return {state,subscription_id:subscription,apply_id:applyId,transport_ready:transportReady};
+ function status(state,subscription,applyId=null,transportReady=false,connection=null){
+  return {state,subscription_id:subscription,apply_id:applyId,transport_ready:transportReady,
+   ...(connection&&{connection_generation:connection.attached.binding.connection_generation})};
  }
 
  return Object.freeze({
@@ -32,7 +33,7 @@ export function manageSourceSubscriptions({bindingId,client,receiver,ingest,conf
      if(!same(existing.request,request))fail('managed_subscription_conflict');
      const state=await confirmation.query(bindingId,existing.connection,existing.applyId);
      assertOpen();assertInitial();
-     return status(state.state,existing.subscription,existing.applyId,state.transport_ready===true);
+     return status(state.state,existing.subscription,existing.applyId,state.transport_ready===true,existing.connection);
     }
     const {view}=await client.create(bindingId,{...request,purpose:'canonical_trigger'});
     assertOpen();assertInitial();checkView(view,request);
@@ -56,11 +57,36 @@ export function manageSourceSubscriptions({bindingId,client,receiver,ingest,conf
      connection=await confirmation.resume(bindingId,receipt.apply_id,{assertCurrent(){assertOpen();assertInitial();}});
     }
     assertOpen();
+    const result=status('pending',subscription,receipt.apply_id,false,connection);
     connections.set(slot,{request:structuredClone(request),connection,subscription,applyId:receipt.apply_id});
     connection=null;
-    return status('pending',subscription,receipt.apply_id);
+    return result;
    }finally{
     connection?.close();
+    pending.delete(slot);
+   }
+  },
+  async reconnect({consumer_id:slot,subscription_id,apply_id,expected_connection_generation},authorize){
+   assertOpen();
+   if(pending.has(slot)||pending.size>=2)fail('managed_subscription_busy');
+   pending.add(slot);
+   let replacement;
+   try{
+    const checkAuthority=await authorize();
+    const check=()=>{assertOpen();checkAuthority();};
+    check();
+    const entry=connections.get(slot);
+    if(!entry||entry.subscription!==subscription_id||entry.applyId!==apply_id||
+     entry.connection.attached.binding.connection_generation!==expected_connection_generation)fail('managed_subscription_conflict');
+    replacement=await confirmation.resume(bindingId,apply_id,{assertCurrent:check,replace_existing:true,expectedGeneration:expected_connection_generation});
+    check();
+    const result=status('pending',subscription_id,apply_id,false,replacement);
+    connections.set(slot,{...entry,connection:replacement});
+    replacement=null;
+    entry.connection.close();
+    return result;
+   }finally{
+    replacement?.close();
     pending.delete(slot);
    }
   },

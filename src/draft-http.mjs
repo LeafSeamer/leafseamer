@@ -94,7 +94,7 @@ function failure(error){
  if(['draft_revision_conflict','metadata_revision_conflict','draft_idempotency_conflict','publication_draft_conflict','publication_idempotency_conflict','binding_approval_conflict','binding_approval_revision','binding_approval_exists','binding_approval_source_changed','run_idempotency_conflict','run_artifact_conflict'].includes(code))return [409,'REVISION_CONFLICT'];
  if(['local_authorization_capacity','local_authorization_context_capacity','draft_capacity','publication_capacity','binding_approval_capacity','binding_approval_event_approval_capacity','peer_binding_capacity','run_capacity'].includes(code))return [429,'CAPACITY_EXCEEDED'];
  if(code==='managed_subscription_busy')return [429,'CAPACITY_EXCEEDED'];
- if(['managed_subscription_conflict','managed_subscription_ended','snapshot_ingest_missing','snapshot_ingest_not_current'].includes(code))return [409,'REVISION_CONFLICT'];
+ if(['managed_subscription_conflict','managed_subscription_ended','snapshot_confirmation_generation','snapshot_ingest_missing','snapshot_ingest_not_current'].includes(code))return [409,'REVISION_CONFLICT'];
  if(code==='forbidden')return [403,'PERMISSION_DENIED'];
  if(code==='conflict')return [409,'REVISION_CONFLICT'];
  if(['run_proposal_request','run_approval_request','run_approval_targets','run_approval_revocation_request'].includes(code))return [422,'INVALID_REQUEST'];
@@ -248,8 +248,9 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
     body=JSON.parse(text);fields(body,['operation','request']);
     if(canonical(body)!==text)fail('local_authorization_request');
     if(req.url===sourceSubscriptionPath){
-     if(body.operation!=='connect')fail('local_authorization_request');
-     fields(body.request,['request_id','consumer_id','scope']);
+     if(body.operation==='connect')fields(body.request,['request_id','consumer_id','scope']);
+     else if(body.operation==='reconnect')fields(body.request,['consumer_id','subscription_id','apply_id','expected_connection_generation']);
+     else fail('local_authorization_request');
     }else if(req.url===schedulePath){
      const names=scheduleRequests.get(body.operation);if(!names)fail('local_authorization_request');
      fields(body.request,names);
@@ -272,7 +273,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
     executionBindingOperations.has(body.operation)&&!runs.bindRecoveryExecution||
     body.operation==='start-recovery-execution'&&!runs.startRecoveryExecution)){empty(res,404);return;}
    if(req.url===sourceSubscriptionPath){
-    const value=await sourceSubscriptions.connect(body.request,async()=>{
+    const value=await sourceSubscriptions[body.operation](body.request,async()=>{
      const handle=await receiver.prepare({binding_id:bindingId,token});
      return ()=>{
       if(closed||res.destroyed)fail('managed_subscription_unavailable');
