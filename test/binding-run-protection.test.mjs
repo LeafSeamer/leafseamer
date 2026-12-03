@@ -445,6 +445,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
  ['恢复延时在原窗口释放直接后继','46',null,'validated','recovery_delay'],
  ['恢复延时达到截止时保护且不提交后继','46',null,'validated','recovery_delay_late'],
  ['恢复结算原子提交目标状态并释放活动执行','47',null,'validated','recovery_settle_success'],
+ ['恢复窗口到期立即保护，迟到成功只归档','47',null,'validated','recovery_settle_window_closed'],
  ['恢复结算槽释放失败时回滚且保留终态','47',null,'validated','recovery_settle_rollback'],
  ['人员一次确认审阅计划并通过原上下文查回预留','47',null,'validated','recovery_settle_reconcile'],
  ['恢复结算可显式采用全套历史成功证据','47',null,'validated','recovery_settle_reconcile'],
@@ -517,11 +518,11 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
   let executionReadAllowed=true;
   let pendingSource=null;
   const domain={clock_domain_id:id()};
-  let expireOnRecoveryBinding=false;
+  let expireOnRecoveryBinding=false,lateRecoveryTime=null;
   const wallTime=()=>({tick:expireOnCompletionWrite&&db.prepare('SELECT 1 FROM automation_arm_completion').pluck().get()?tick+2000000000n:tick,
-   domain,validBeforeTick,acquisition_ref:proof,lower:epoch,drift_ppb:100000,monotonic_quantization_ns:'10',upper:(
+   domain,validBeforeTick,acquisition_ref:proof,lower:lateRecoveryTime??epoch,drift_ppb:100000,monotonic_quantization_ns:'10',upper:lateRecoveryTime??((
     expireOnPlanWrite&&db.prepare('SELECT 1 FROM automation_execution_seal').pluck().get()||
-    expireOnRecoveryBinding&&db.prepare('SELECT 1 FROM automation_recovery_execution_binding').pluck().get())?epoch+250000000n:epoch});
+    expireOnRecoveryBinding&&db.prepare('SELECT 1 FROM automation_recovery_execution_binding').pluck().get())?epoch+250000000n:epoch)});
   const proof={id:id(),revision:'1',digest:digest('reviewed test profile')};
   pairing.expires_ns=String(epoch+3600000000000n);pairing.transcript_digest=digest(pairing.transcript);
   authEvidence.grant_ref=proof;
@@ -1693,6 +1694,23 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
              assert.deepEqual(await startExecution(),starts[0]);
              assert.equal(recoveryCommandCalls,2);
             }
+           }
+           if(commandCase==='recovery_settle_window_closed'){
+            lateRecoveryTime=BigInt(start.eligible_before_ns);
+            const current=await poll(value=>value.protection==='recovery_start_window_closed');
+            assert.equal(current.completion,null);
+            assert.equal(afterWait(current).submission.terminal,null);
+            assert.equal(runs.get(null,run.run_id).lifecycle,'paused');
+            returnFollowUpTerminal=true;
+            runs.startSubmissionRecovery();
+            const archived=await poll(value=>value.reconciliation_required===true);
+            assert.equal(archived.protection,'recovery_start_window_closed');
+            assert.equal(archived.completion,null);
+            assert.equal(afterWait(archived).submission.terminal.state.outcome,'succeeded');
+            assert.equal(recoveryCommandCalls,2);
+            assert.deepEqual((await startExecution()).body,starts[0].body);
+            assert.equal(recoveryCommandCalls,2);
+            return;
            }
            if(settling&&delayRecovery)await poll(()=>settlementObservedBeforeTerminal);
            if(settlementRollback)expireActionTransportsThrough=sourceTransportReads;

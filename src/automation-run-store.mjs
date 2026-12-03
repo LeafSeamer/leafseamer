@@ -1898,8 +1898,9 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
  }
  function recoveryStartClock({observed_at,eligible_before_ns}){
   const now=authority.runApprovalTimeInTransaction();
-  need(same(now.domain,observed_at.domain)&&now.tick>=BigInt(observed_at.tick_ns)&&now.tick<now.validBeforeTick&&
-   now.upper<BigInt(eligible_before_ns),'run_recovery_dispatch_expired');
+  need(same(now.domain,observed_at.domain)&&now.tick>=BigInt(observed_at.tick_ns)&&now.tick<now.validBeforeTick,
+   'run_recovery_dispatch_expired');
+  need(now.upper<BigInt(eligible_before_ns),'recovery_start_window_closed');
   return {tick_ns:String(now.tick),upper_ns:String(now.upper),valid_before_tick_ns:String(now.validBeforeTick),
    runtime_domain_ref:now.domain,acquisition_ref:now.acquisition_ref,lower_ns:String(now.lower),
    ...(now.drift_ppb!==undefined&&{drift_ppb:now.drift_ppb,monotonic_quantization_ns:now.monotonic_quantization_ns})};
@@ -1923,7 +1924,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    let wait=null;
    try{if(recoveryDispatchLive())wait=await dispatchRecovery(id,startEvidence,settlementEvidence);}
    catch(error){
-    const reason=error.code==='delay_window_expired'?error.code:'recovery_dispatch_unavailable';
+    const reason=['delay_window_expired','recovery_start_window_closed'].includes(error.code)?error.code:'recovery_dispatch_unavailable';
     if(recoveryDispatchLive())try{writer(()=>recoveryDispatch.protect(id,reason));}catch{}
    }finally{actionReaders.delete(id);runningRecoveryDispatch.delete(id);}
    if(wait!=null&&recoveryDispatchLive()){
@@ -1947,7 +1948,13 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
     const pending=writer(()=>{
      const {value,submission}=recordedSubmission(id,stepId);
      if(value.protection||submission.terminal)return false;
-     recoveryDispatchClock(value);return true;
+     try{recoveryDispatchClock(value);}
+     catch(error){
+      if(error.code!=='recovery_start_window_closed')throw error;
+      recoveryDispatch.protect(id,error.code);
+      return false;
+     }
+     return true;
     });
     if(pending)scheduleRecoveryTerminal(id,stepId,settlementEvidence);
    }catch{}
