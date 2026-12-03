@@ -680,3 +680,6 @@ Schema 38 支持原子受理记录。受理事务将场次、激活修订、排�
 product11 的 `GET /api/v1/runs/{run_id}/executions/{execution_id}/recovery-review?expected_run_revision=…` 要求人员身份和所属定义的 `run.read`。服务从原执行重新观察保护和资源，核对暂停运行、活动执行、发布及来源。返回计划模式、未满足的条件、逐步决定与原因。查询不预留执行、不保存预览，也不刷新原预览的截止时间。
 
 工作台使用 product10 的 `GET /api/v1/runs/{run_id}/executions/{execution_id}/steps/{step_id}` 读取与本机 `inspect-execution-step` 相同的结果。请求携带 Seamer 定向令牌与精确契约头。服务按所属定义核验 `run.read`，恢复执行仅允许人员读取，发送响应前再次核验。
+
+
+人员审阅后可使用 `POST /api/v1/runs/{run_id}/resume` 确认恢复。请求携带原执行标识、运行修订、`review_digest` 和定向令牌对应的 `resumeRun` 上下文及 CSRF 凭据。Seamer 在点击后签发限时预览，对比全部依据与人员授权，重核成功后原子预留新执行。HTTP 202 返回预留回执。原运行继续暂停。以同一人员的 `run.read` 和 `request.read` 权限调用 `POST /api/v1/runs/{run_id}/recovery-reservations/lookup`，提交原上下文标识和幂等键即可查原。

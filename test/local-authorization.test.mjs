@@ -48,7 +48,13 @@ test('恢复上下文要求人员、当前签发方权限、本地授权及近�
  f.handles.get(stale).recent_authentication.expires_at='2000-01-01T00:00:00.000Z';
  assert.throws(()=>f.auth.createResumeRunContext(stale,options),{code:'local_authorization_recent'});
  const context=f.auth.createResumeRunContext(operator,options);
+ const request={...options,audience:f.service.service_id,selection,operations:['resumeRun']};
+ assert.throws(()=>f.auth.createRequestContext(stale,request),{code:'local_authorization_recent'});
+ assert.throws(()=>f.auth.createRequestContext(operator,{...request,operations:['resumeRun','createRun']}),{code:'local_authorization_operations'});
+ const browserContext=f.auth.createRequestContext(operator,request);
  f.advance(1000000n);
+ assert.deepEqual(f.auth.getRequestContext(operator,browserContext.context_id),browserContext);
+ assert.throws(()=>f.auth.getRequestContext(f.handle(f.principal,scopes),browserContext.context_id),{code:'local_authorization_context'});
  assert.deepEqual(context.operations,['resumeRun']);
  const input={authentication:operator,operation_id:'resumeRun',definition_id:id(),context_id:context.context_id};
  assert.equal(f.auth.confirmDraftResult(input).actor.principal_kind,'human');

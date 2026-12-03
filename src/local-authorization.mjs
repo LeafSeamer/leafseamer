@@ -207,7 +207,10 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
     recheck(handle,actor,true);need(same(current(actor.subject_id),actor.subject_id===id?grant:actor.grant),'changed');return result;
    });
   },
-  createRequestContext(handle,request){return issueContext(handle,request);},
+  createRequestContext(handle,request){
+   const resume=request.operations?.length===1&&request.operations[0]===resumeOperation;
+   return issueContext(handle,request,resume?resumeOperation:null);
+  },
   createRunApprovalContext(handle,options){
    need(fields(options,['ttl_ms','max_unique_requests']),'request');
    return issueContext(handle,{...options,audience:service.service_id,selection,operations:[proposalOperation]},proposalOperation);
@@ -278,7 +281,12 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
   confirmDraftResult(input){return writer(()=>draftProof({...input,scope}));},
   getRequestContext(handle,id){return writer(()=>{
    const row=db.prepare('SELECT body_jcs,digest FROM local_request_context WHERE context_id=?').raw().get(id);need(row,'context');const stored=decode(row[0],row[1]);
-   authorized(handle,'request.create');const result=context(handle,id,stored.context.operations[0]).original.context;allowed(result.operations,handle);return result;
+   authorized(handle,'request.create');
+   const {found,original}=context(handle,id,stored.context.operations[0]),result=original.context;
+   if(resumeEnabled&&result.operations.length===1&&result.operations[0]===resumeOperation){
+    need(found.value.snapshot.principal_kind==='human','human');recheck(handle,found,true);
+   }else allowed(result.operations,handle);
+   return result;
   });},
   commitRequestInTransaction({proof,transaction_id}){
    assertContextCapacity(proof);

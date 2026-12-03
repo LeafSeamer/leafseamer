@@ -34,10 +34,11 @@ const {startPeerPairingTransport}=await import(pathToFileURL(path.join(packageRo
 const {automationCommandIdentity}=await import(pathToFileURL(path.join(packageRoot,'dist','runtime','peer-automation-command.mjs')));
 const {startDraftHttp}=await import(pathToFileURL(path.join(packageRoot,'dist','draft-http.mjs')));
 const {createClient,contractSelection}=await import(pathToFileURL(path.join(packageRoot,'dist','sdk','index.mjs')));
-function publicRunClient(app,ca){
+function publicRunClient(app,ca,extraHeaders={},observeHeaders=()=>{}){
  return createClient('seamer',contractSelection,packet=>new Promise((resolve,reject)=>{
  const headers=Object.fromEntries([...packet.headers,['Authorization','Bearer v1.'+id()+'.'+'A'.repeat(43)]]);
- const request=https.request(new URL(packet.target,app.origin),{method:packet.method,headers,ca,agent:false},response=>{
+ const request=https.request(new URL(packet.target,app.origin),{method:packet.method,headers:{...headers,...extraHeaders},ca,agent:false},response=>{
+  observeHeaders(response.headers);
   const body=[];response.on('data',chunk=>body.push(chunk));response.on('error',reject);
   response.on('end',()=>resolve({status:String(response.statusCode),headers:Object.entries(response.headers),body:Buffer.concat(body)}));
  });request.on('error',reject);request.end(packet.body);
@@ -445,6 +446,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
  ['恢复延时达到截止时保护且不提交后继','46',null,'validated','recovery_delay_late'],
  ['恢复结算原子提交目标状态并释放活动执行','47',null,'validated','recovery_settle_success'],
  ['恢复结算槽释放失败时回滚且保留终态','47',null,'validated','recovery_settle_rollback'],
+ ['人员一次确认审阅计划并通过原上下文查回预留','47',null,'validated','recovery_settle_reconcile'],
  ['恢复结算可显式采用全套历史成功证据','47',null,'validated','recovery_settle_reconcile'],
  ['R5 提交前目标资格撤回时保留原状态和终态','32',null,'validated','r5_grant_revoked'],
  ['R5 释放写入失败全量回滚并保留对账资格','32',null,'validated','r5_rollback'],
@@ -1326,9 +1328,14 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
          targets:[{...pending,state:'applied',receipt_ref:ref('run_approval_protection_receipt',target,applied.receipt_id,digest(applied)),
           deny_through_generation:applied.deny_through_generation,device_ids:[action.device_id]}]}};
         const {leaves:[listener],ca}=peerCertificates();
+        const browserOrigin='https://127.0.0.1:45111';
+        const publicContext={context_id:contextId,service_id:assembly.service.service_id,issuer_id:actor.issuer_id,issuer_epoch:actor.issuer_epoch,
+         principal_id:actor.principal_id,audience:assembly.service.service_id,operations:['resumeRun'],context_epoch:assembly.service.request_epoch,
+         issued_at:'2026-01-01T00:00:00.000Z',expires_at:'2026-01-01T00:01:00.000Z',ttl_ms:60000,max_unique_requests:1,selection:contractSelection};
         const failures=[];
         const app=await startDraftHttp({cert:listener.cert,key:listener.key,bindingId:id(),service:assembly.service,bootId:boot,
-         receiver:{async prepare(){return null;}},authorization:{},drafts:{},runs,localRunApprovals:true,onFailure:value=>failures.push(value)});
+         receiver:{async prepare(){return null;}},allowedOrigins:[browserOrigin],
+         authorization:{createRequestContext:()=>publicContext,getRequestContext:()=>publicContext},drafts:{},runs,localRunApprovals:true,onFailure:value=>failures.push(value)});
         const httpsRead=(payload,operation='inspect-recovery-evidence')=>new Promise((resolve,reject)=>{
          const body=Buffer.from(canonical({operation,request:payload}));
          const req=https.request(new URL('/auth/local-run-approvals/v1',app.origin),{method:'POST',ca,agent:false,
@@ -1382,6 +1389,31 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
           assert.equal(reviewResponse.body.mode,previewResult.body.result.preview.plan.mode);
           assert.deepEqual(reviewResponse.body.steps.map(step=>[step.step_id,step.decision,step.reason]),
            previewResult.body.result.preview.plan.items.map(step=>[step.step_id,step.decision,step.reason]));
+          if(label==='人员一次确认审阅计划并通过原上下文查回预留'){
+           const headers={Origin:browserOrigin,Authorization:'Bearer v1.'+id()+'.'+'A'.repeat(43)};
+           const client=publicRunClient(app,ca,headers,h=>{if(h['x-csrf-token'])headers['x-csrf-token']=h['x-csrf-token'];});
+           const path={run_id:run.run_id},context={context_id:contextId,idempotency_key:id()};
+           const body={context,execution_id:executionId,expected_revision:expected.run_revision,review_digest:reviewResponse.body.review_digest};
+           const send=(patch={})=>client.call('resumeRun',{path,body:{...body,...patch}});
+           const lookup=()=>client.call('lookupReviewedRecovery',{path,body:context});
+           assert.equal((await send()).status,'403');
+           const issued=await client.call('createRequestContext',{body:{audience:assembly.service.service_id,operations:['resumeRun'],ttl_ms:60000,max_unique_requests:1,selection:contractSelection}});
+           assert.equal(issued.status,'201',JSON.stringify({issued,failures}));
+           assert.equal((await lookup()).body.result,null);
+           resumeAllowed=false;assert.equal((await send()).status,'403');resumeAllowed=true;
+           const count=()=>db.prepare('SELECT count(*) FROM automation_recovery_preview').pluck().get(),before=count();
+           assert.equal((await send({review_digest:digest('other review')})).status,'409');assert.equal(count(),before);
+           transportChanged=true;assert.equal((await send()).status,'409');transportChanged=false;
+           assert.equal(count(),before);
+           const won=await Promise.all([send(),send()]);
+           assert.deepEqual(won.map(r=>r.status),['202','202'],JSON.stringify({won,failures}));
+           const receipt=won[0].body;assert.deepEqual(won[1].body,receipt);assert.equal(receipt.state,'reserved');
+           assert.equal((await send({expected_revision:'1'})).status,'409');
+           assert.deepEqual((await lookup()).body.result,receipt);
+           assert.equal(runs.get(null,run.run_id).lifecycle,'paused');assert.equal(runs.get(null,run.run_id).active_execution_id,receipt.new_execution_id);
+           assert.equal(db.prepare('SELECT count(*) FROM automation_recovery_operation').pluck().get(),1);
+           return;
+          }
           const {preview_ref}=previewResult.body.result;
           const resume={run_id:run.run_id,reservation:{context:{context_id:contextId,idempotency_key:id()},preview_ref,expected_revision:expected.run_revision}};
           const submit=payload=>httpsRead(payload,'resume');

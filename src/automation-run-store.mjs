@@ -1490,22 +1490,29 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   need(window.service_boot_id===bootId&&same(window.domain,now.domain)&&now.tick>=BigInt(window.issued_tick_ns)&&
    now.tick<BigInt(window.expires_tick_ns),'run_recovery_protection_expired');
  }
+ function reviewedRecoveryDigest(snapshot,plan,proof){
+  return digest({service_boot_id:bootId,request_epoch:proof.request_epoch,actor:proof.actor,authorization_digest:proof.authorization_digest,snapshot,plan});
+ }
  function getRecoveryReview(authentication,runId,executionId,revision){
   checked('LifecycleRevision',revision);
   return observeRecoveryProtection(authentication,runId,executionId,{includeResources:true,previewRevision:revision,
-   finish(snapshot,plan,_proof,_start,_now,_transports,_preparations,{blockers,confirmReview}){
+   finish(snapshot,plan,proof,_start,_now,_transports,_preparations,{blockers,confirmReview}){
     const {run_id,run_revision,execution_ref,arm_generation,artifact_ref}=snapshot;
     const steps=plan.items.map(item=>({step_id:item.step_id,decision:item.decision,reason:item.reason,
      previous_command_ref:item.source_command_ref,parameters_digest:item.parameters_digest,
      evidence_digests:item.completion_evidence_refs.map(ref=>ref.digest)}));
     return {view:{run_id,run_revision,execution_ref,slot_revision:snapshot.slot.revision,arm_generation,artifact_ref,
-     mode:plan.mode,blockers,steps},beforeSend:confirmReview};
+     mode:plan.mode,blockers,steps,review_digest:reviewedRecoveryDigest(snapshot,plan,proof)},beforeSend:confirmReview};
    }});
  }
- function previewRecovery(authentication,runId,executionId,revision){
+ function previewRecovery(authentication,runId,executionId,revision,reviewDigest=null){
   checked('LifecycleRevision',revision);
   return observeRecoveryProtection(authentication,runId,executionId,{includeResources:true,previewRevision:revision,
    finish(snapshot,plan,proof,start,now){
+    if(reviewDigest!==null){
+     need(reviewedRecoveryDigest(snapshot,plan,proof)===reviewDigest,'run_recovery_preview_changed');
+     need(plan.mode!=='blocked','run_recovery_ineligible');
+    }
     const expires=start.tick+preflightWindowNs;
     const window={service_boot_id:bootId,domain:start.domain,issued_tick_ns:String(now.tick),
      expires_tick_ns:String(expires<start.validBeforeTick?expires:start.validBeforeTick)};
@@ -1531,12 +1538,20 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   });
   return verifyRecoveryPreview(authentication,current,()=>current.saved);
  }
- async function resumeRun(authentication,runId,request){
+ function resumeRun(authentication,runId,request){
+  return reserveRecovery(authentication,runId,request,false);
+ }
+ function confirmReviewedRecovery(authentication,runId,request){
+  return reserveRecovery(authentication,runId,request,true);
+ }
+ async function reserveRecovery(authentication,runId,request,reviewed){
   checked('LifecycleId',runId);
-  need(fields(request,'context,expected_revision,preview_ref')&&fields(request.context,'context_id,idempotency_key'),'run_recovery_preview_reference');
-  const {context,expected_revision,preview_ref}=structuredClone(request);
+  need(fields(request,reviewed?'context,execution_id,expected_revision,review_digest':'context,expected_revision,preview_ref')&&
+   fields(request.context,'context_id,idempotency_key'),'run_recovery_preview_reference');
+  const {context,expected_revision,execution_id,review_digest,preview_ref}=structuredClone(request);
   checked('LifecycleId',context.context_id);checked('LifecycleId',context.idempotency_key);checked('LifecycleRevision',expected_revision);
-  const requestDigest=digest({operation:resumeOperation,run_id:runId,expected_revision,preview_ref});
+  if(reviewed){checked('LifecycleId',execution_id);checked('LifecycleDigest',review_digest);}
+  const requestDigest=digest({operation:resumeOperation,run_id:runId,expected_revision,...(reviewed?{execution_id,review_digest,context_id:context.context_id}:{preview_ref})});
   function lookup(){
    const run=proposalRun(runId),proof=authorize(authentication,'getRun',run.definition_id,null);
    need(proof.actor.principal_kind==='human','local_authorization_human');
@@ -1548,6 +1563,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    const entry=lookup();if(entry.prior)return entry;
    const approval=authorize(authentication,resumeOperation,entry.run.definition_id,context.context_id);
    need(same(approval.actor,entry.proof.actor)&&approval.authentication_evidence,'local_authorization_human');
+   if(reviewed)return {...entry,approval};
    const {saved}=recoveryPreviewInTransaction(authentication,runId,preview_ref);
    need(saved.preview.snapshot.run_revision===expected_revision&&!recoveries.active(runId),'run_recovery_operation_conflict');
    checkRecoveryPreviewWindow(saved.preview.window,authority.runApprovalTimeInTransaction());
@@ -1556,14 +1572,15 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
   });
   if(initial.prior)return recoveryReceipt(initial.prior);
   try{
-   return await verifyRecoveryPreview(authentication,initial,now=>{
+   const saved=reviewed?await previewRecovery(authentication,runId,execution_id,expected_revision,review_digest):initial.saved;
+   return await verifyRecoveryPreview(authentication,{saved,proof:initial.proof},now=>{
     const current=lookup();if(current.prior)return recoveryReceipt(current.prior);
     const approval=authorize(authentication,resumeOperation,current.run.definition_id,context.context_id);
     need(current.key===initial.key&&same(initial.approval,approval),'run_authorization_changed');
     authority.assertRunCapacityInTransaction(approval);
-    const result=recoveries.reserve({saved:initial.saved,proof:approval,key:current.key,requestDigest,contextId:context.context_id,now});
+    const result=recoveries.reserve({saved,proof:approval,key:current.key,requestDigest,contextId:context.context_id,now});
     need(same(approval,authorize(authentication,resumeOperation,current.run.definition_id,context.context_id)),'run_authorization_changed');
-    checkRecoveryPreviewWindow(initial.saved.preview.window,authority.runApprovalTimeInTransaction());
+    checkRecoveryPreviewWindow(saved.preview.window,authority.runApprovalTimeInTransaction());
     return recoveryReceipt(result);
    });
   }catch(error){
@@ -2373,7 +2390,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    return writer(()=>{visibleRecovery(authentication,runId);return recoveryPreparations.binding(reservedRecovery(runId,operationId));});
   }}),
   ...(recoveryPreparations?.start&&{startRecoveryExecution}),
-  ...(recoveries&&{resumeRun,getRecoveryOperation(authentication,runId,operationId){
+  ...(recoveries&&{resumeRun,confirmReviewedRecovery,getRecoveryOperation(authentication,runId,operationId){
    checked('LifecycleId',runId);checked('LifecycleId',operationId);
    return writer(()=>{
     visibleRecovery(authentication,runId);

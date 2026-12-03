@@ -6,8 +6,12 @@ import {TLSSocket} from 'node:tls';
 import {createHttpAdapter} from './sdk/http.mjs';
 import {contractSelection as selection} from './sdk/index.mjs';
 import {canonical,fields,same,digest} from './runtime/auth-clock-value.mjs';
-const supported=new Set(['createRequestContext','createDefinition','getDraft','updateDraft','updateDefinitionMetadata','lookupAutomationRequest','publishDefinition','getDefinitionVersion','getPublishedArtifact','getCompiledProgram','getIndependenceProof','queryBindingCandidate','approveDefinitionBindings','getBindingApproval','revokeBindingApproval','lookupBindingApproval','createRun','getRun','getExecutionStep','getRecoveryReview','getActivationSlot']);
-const protectedWrites=new Set(['publishDefinition','approveDefinitionBindings','revokeBindingApproval']);
+const supported=new Set(['createRequestContext','createDefinition','getDraft','updateDraft','updateDefinitionMetadata','lookupAutomationRequest','publishDefinition','getDefinitionVersion','getPublishedArtifact','getCompiledProgram','getIndependenceProof','queryBindingCandidate','approveDefinitionBindings','getBindingApproval','revokeBindingApproval','lookupBindingApproval','createRun','getRun','getExecutionStep','getRecoveryReview','resumeRun','lookupReviewedRecovery','getActivationSlot']);
+const protectedWrites=new Set(['publishDefinition','approveDefinitionBindings','revokeBindingApproval','resumeRun']);
+function reservationView({operation}){
+ const {run_id,operation_id,new_execution_id,committed_run_revision,committed_slot_revision,request_digest,context_id,state}=operation;
+ return {run_id,operation_id,prior_execution_id:operation.source_execution_ref.object_id,new_execution_id,committed_run_revision,committed_slot_revision,context_id,request_digest,state};
+}
 const bindingView=v=>({scope:v.scope,approval_ref:{id:v.approval_id,revision:v.revision,digest:digest(v)},definition_id:v.definition_id,state:v.state,purpose:v.purpose,registration_ref:v.registration_ref,bundle_digest:v.bundle_digest,bundle:v.bundle});
 const maximumBody=16777216,maximumReserved=33554432;
 const permissionPath='/auth/local-permissions/v1',eventBindingPath='/auth/local-event-bindings/v1',localRequestLimit=32768;
@@ -393,6 +397,20 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    }else if(op==='getRun'){
     const id=request.parameters.path.run_id;
     result=runs.get(handle,id);confirm=()=>{if(!same(result,runs.get(handle,id)))fail('run_integrity');};
+   }else if(op==='resumeRun'){
+    if(!runs?.confirmReviewedRecovery)fail('run_unavailable');
+    const {run_id}=request.parameters.path;
+    const receipt=await runs.confirmReviewedRecovery(handle,run_id,body);
+    result=reservationView(receipt);status=202;
+    confirm=()=>{if(!same(result,reservationView(runs.getRecoveryOperation(handle,run_id,result.operation_id))))fail('run_integrity');};
+   }else if(op==='lookupReviewedRecovery'){
+    if(!runs?.lookupRecoveryOperation)fail('run_unavailable');
+    const read=()=>{
+     const {result}=runs.lookupRecoveryOperation(handle,request.parameters.path.run_id,body);
+     if(result&&result.operation.context_id!==body.context_id)fail('run_recovery_operation_conflict');
+     return {result:result?reservationView(result):null};
+    };
+    result=read();confirm=()=>{if(!same(result,read()))fail('run_recovery_operation_conflict');};
    }else if(op==='getRecoveryReview'){
     if(!runs?.getRecoveryReview)fail('run_unavailable');
     const {run_id,execution_id}=request.parameters.path;

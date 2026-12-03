@@ -1,9 +1,9 @@
 {
   "format": "leafseamer-seamer-sdk/1",
-  "manifest_sha256": "1d51a1ed2c2aa804082759ab17e566ea921dc9f9350295b2790935d9504cb0b2",
+  "manifest_sha256": "82155082cd9a8243410a068134b03baba981af337dd026d645a0e0182b2a2b50",
   "selection": {
-    "contract_id": "leafseamer.api.v1.product11",
-    "contract_digest": "sha256:95f7254a002da880ea60381054e5d3870bb8cc6898f74764987877dafc25be37"
+    "contract_id": "leafseamer.api.v1.product12",
+    "contract_digest": "sha256:ce3a8e1bde3593d02ca9aa813b048b0431e2d44a7652cf13177bff62e26be973"
   },
   "license_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
 }
