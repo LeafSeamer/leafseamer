@@ -1458,11 +1458,23 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    const snapshot={...current.previewBasis,...evidence,sources,source_pause_resolution_refs:[]};
    const items=recoveryPlan(current.execution,current.executionSteps,evidence.current_resources);
    const protectedScopes=targets.map(({target_scope})=>target_scope);
-   const ready=evidence.recovery_evidence_state==='verified'&&snapshot.publication_current&&snapshot.unresolved_latch_ids.length===0&&
-    protectedScopes.length===snapshot.target_scopes.length&&snapshot.target_scopes.every(scope=>protectedScopes.some(target=>same(target,scope)))&&
-    sources.every(hasCurrentSourceContinuity)&&items.every(item=>item.decision!=='stop');
-   const mode=!ready?'blocked':items.every(item=>item.decision==='retain_success')?'reconcile_commit':'execute';
-   return finish(snapshot,{mode,items,target_scopes:snapshot.target_scopes},current.proof,start,recheckTime(),sourceTransports,preparations.value);
+   const blockers=[];
+   if(!protectionVerified)blockers.push('protection');
+   if(!resourcesVerified)blockers.push('resources');
+   if(!allCovered||protectedScopes.length!==snapshot.target_scopes.length||
+    !snapshot.target_scopes.every(scope=>protectedScopes.some(target=>same(target,scope))))blockers.push('target_coverage');
+   if(!snapshot.publication_current)blockers.push('publication');
+   if(snapshot.unresolved_latch_ids.length)blockers.push('pause_latches');
+   if(!sources.every(hasCurrentSourceContinuity))blockers.push('source_continuity');
+   if(items.some(item=>item.decision==='stop'))blockers.push('step_stopped');
+   const mode=blockers.length?'blocked':items.every(item=>item.decision==='retain_success')?'reconcile_commit':'execute';
+   const confirmReview=()=>writer(()=>{
+    need(same(current,capture()),'run_recovery_execution_conflict');
+    for(const source of sources)if(source.transport)sourceTransports.get(source.source.baseline_ref.apply_id).assertCurrentInTransaction();
+    recheckTime();
+   });
+   return finish(snapshot,{mode,items,target_scopes:snapshot.target_scopes},current.proof,start,recheckTime(),sourceTransports,preparations.value,
+    {blockers,confirmReview});
   });
  }
  function recoveryPreviewInTransaction(authentication,runId,reference){
@@ -1477,6 +1489,18 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
  function checkRecoveryPreviewWindow(window,now){
   need(window.service_boot_id===bootId&&same(window.domain,now.domain)&&now.tick>=BigInt(window.issued_tick_ns)&&
    now.tick<BigInt(window.expires_tick_ns),'run_recovery_protection_expired');
+ }
+ function getRecoveryReview(authentication,runId,executionId,revision){
+  checked('LifecycleRevision',revision);
+  return observeRecoveryProtection(authentication,runId,executionId,{includeResources:true,previewRevision:revision,
+   finish(snapshot,plan,_proof,_start,_now,_transports,_preparations,{blockers,confirmReview}){
+    const {run_id,run_revision,execution_ref,arm_generation,artifact_ref}=snapshot;
+    const steps=plan.items.map(item=>({step_id:item.step_id,decision:item.decision,reason:item.reason,
+     previous_command_ref:item.source_command_ref,parameters_digest:item.parameters_digest,
+     evidence_digests:item.completion_evidence_refs.map(ref=>ref.digest)}));
+    return {view:{run_id,run_revision,execution_ref,slot_revision:snapshot.slot.revision,arm_generation,artifact_ref,
+     mode:plan.mode,blockers,steps},beforeSend:confirmReview};
+   }});
  }
  function previewRecovery(authentication,runId,executionId,revision){
   checked('LifecycleRevision',revision);
@@ -2336,7 +2360,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    return writer(()=>recoveryEvidenceInTransaction(authentication,runId,executionId).evidence);
   },observeRecoveryProtection:(authentication,runId,executionId)=>observeRecoveryProtection(authentication,runId,executionId),
   preflightRecovery:(authentication,runId,executionId)=>observeRecoveryProtection(authentication,runId,executionId,{includeResources:true})}),
-  ...(recoveryPreviews&&{previewRecovery,getRecoveryPreview:(authentication,runId,reference)=>writer(()=>recoveryPreviewInTransaction(authentication,runId,reference).saved),
+  ...(recoveryPreviews&&{getRecoveryReview,previewRecovery,getRecoveryPreview:(authentication,runId,reference)=>writer(()=>recoveryPreviewInTransaction(authentication,runId,reference).saved),
    revalidateRecoveryPreview}),
   ...(recoveryPreparations&&{prepareRecovery,getRecoveryPreparation(authentication,runId,operationId){
    for(const id of [runId,operationId])checked('LifecycleId',id);

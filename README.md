@@ -676,4 +676,7 @@ Schema 38 支持原子受理记录。受理事务将场次、激活修订、排�
 
 人员可向同一排期接口提交 `get-generation`，请求包含 `schedule_id`、`version`、`generation_id`。从 `rolling.latest_generation_id` 沿每条记录的 `body.prior_generation_id` 可查到本版各次生成的区间、场次和依据。人工改版的预览绑定当时的覆盖末日；若发布或激活时已继续延展，需重新预览并确认覆盖区间。
 
+
+product11 的 `GET /api/v1/runs/{run_id}/executions/{execution_id}/recovery-review?expected_run_revision=…` 要求人员身份和所属定义的 `run.read`。服务从原执行重新观察保护和资源，核对暂停运行、活动执行、发布及来源。返回计划模式、未满足的条件、逐步决定与原因。查询不预留执行、不保存预览，也不刷新原预览的截止时间。
+
 工作台使用 product10 的 `GET /api/v1/runs/{run_id}/executions/{execution_id}/steps/{step_id}` 读取与本机 `inspect-execution-step` 相同的结果。请求携带 Seamer 定向令牌与精确契约头。服务按所属定义核验 `run.read`，恢复执行仅允许人员读取，发送响应前再次核验。

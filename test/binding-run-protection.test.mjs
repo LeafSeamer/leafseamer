@@ -47,7 +47,7 @@ async function verifyRecoveryBackup(db,fixture,executionId,unsettled){
  const copy=path.join(fixture.dir,'recovery-backup.sqlite');
  await db.backup(copy);
  const file=new Database(copy,{fileMustExist:true});
- try{file.pragma('journal_mode=DELETE');}finally{file.close();}
+ try{assert.equal(file.pragma('journal_mode=DELETE',{simple:true}),'delete');}finally{file.close();}
  const {service_id,database_instance_id,schema_revision,request_epoch}=fixture.store.identity;
  const receipt={state:'staged',engine:'3.53.4',backup_operation_id:id(),
   scope:{authority:'seamer',service_id,database_instance_id,schema_revision,request_epoch,control_epoch:null}};
@@ -1375,6 +1375,13 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
           const previewResult=await httpsRead({...request,expected_revision:expected.run_revision},'preview-recovery');
           assert.equal(previewResult.status,200,JSON.stringify(previewResult.body));
           assert.equal(previewResult.body.result.preview.plan.mode,reconcileRecovery?'reconcile_commit':'execute',JSON.stringify(previewResult.body.result.preview));
+          const reviewResponse=await publicRunClient(app,ca).call('getRecoveryReview',{
+           path:{run_id:run.run_id,execution_id:executionId},query:{expected_run_revision:expected.run_revision}});
+          assert.equal(reviewResponse.status,'200');
+          assert.deepEqual(reviewResponse.body.blockers,[]);
+          assert.equal(reviewResponse.body.mode,previewResult.body.result.preview.plan.mode);
+          assert.deepEqual(reviewResponse.body.steps.map(step=>[step.step_id,step.decision,step.reason]),
+           previewResult.body.result.preview.plan.items.map(step=>[step.step_id,step.decision,step.reason]));
           const {preview_ref}=previewResult.body.result;
           const resume={run_id:run.run_id,reservation:{context:{context_id:contextId,idempotency_key:id()},preview_ref,expected_revision:expected.run_revision}};
           const submit=payload=>httpsRead(payload,'resume');
@@ -1805,6 +1812,19 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
           assert.equal(preview.plan.mode,'blocked');
           assert.equal(preview.plan.items[0].decision,'stop');
           assert.equal(preview.plan.items[0].reason,'effect_unresolved');
+          const publicClient=publicRunClient(app,ca);
+          const review=(revision=expected.run_revision)=>publicClient.call('getRecoveryReview',{
+           path:{run_id:run.run_id,execution_id:executionId},query:{expected_run_revision:revision}});
+          const observed=await review();
+          assert.equal(observed.status,'200',JSON.stringify(observed));
+          assert.equal(observed.body.mode,'blocked');
+          assert.ok(observed.body.blockers.includes('step_stopped'));
+          assert.equal(observed.body.steps[0].decision,'stop');
+          assert.equal(observed.body.steps[0].reason,'effect_unresolved');
+          assert.deepEqual(observed.body.execution_ref,expected.execution_ref);
+          assert.equal(observed.body.slot_revision,preview.snapshot.slot.revision);
+          assert.equal((await review('5')).status,'409');
+          principalKind='service';assert.equal((await review()).status,'403');principalKind='human';
           const byRef={run_id:run.run_id,preview_ref};
           assert.deepEqual(await httpsRead(byRef,'get-recovery-preview'),created);
           assert.deepEqual(await httpsRead(byRef,'revalidate-recovery-preview'),created);
