@@ -106,8 +106,14 @@ test('安装包当前版本并发初始化只发布一个完整实例',async t=>
  assert.equal(created.ready,false);
  assert.ok(Number(created.schema_revision)>=59);
  assert.deepEqual(fs.readdirSync(dir),['seamer.sqlite']);
+ const before=originals(dir);
  const status=await promisify(execFile)(process.execPath,[cli,'identity-status','--data-dir',dir]);
  assert.deepEqual(JSON.parse(status.stdout),{...created,event:'identity_status'});
+ const deployment=await promisify(execFile)(process.execPath,[cli,'storage-status','--data-dir',dir]);
+ const {authority,service_id,database_instance_id,schema_revision,maintenance_state}=created;
+ assert.deepEqual(JSON.parse(deployment.stdout),{event:'storage_status',authority,service_id,database_instance_id,schema_revision,maintenance_state,ready:false});
+ assert.deepEqual(originals(dir),before);
+ assert.deepEqual(before.service_boot,[]);
  const invalid=path.join(dir,'invalid');
  for(const target of ['0','058','current ','999']){
   assert.throws(()=>initializeStorage(invalid,target),{code:'migration_target'});
@@ -123,8 +129,14 @@ test('安装包当前版本并发初始化只发布一个完整实例',async t=>
 test('安装包当前版本显式升级保留非空库身份、草稿及原迁移',t=>{
  const {dir,identity}=seeded(t),before=originals(dir),cli=path.join(packageRoot,'dist/cli.mjs');
  const args=[cli,'migrate-storage','--data-dir',dir,'--to-revision','current'];
+ const status=()=>spawnSync(process.execPath,[cli,'identity-status','--data-dir',dir],{encoding:'utf8',windowsHide:true});
+ assert.deepEqual(JSON.parse(status().stdout),{...identity,event:'identity_status',ready:false});
+ assert.deepEqual(originals(dir),before);
  const active=openStorage(dir);
- try{assert.throws(()=>migrateStorage(dir,'current'),{code:'database_in_use'});}finally{active.close();}
+ try{
+  assert.throws(()=>migrateStorage(dir,'current'),{code:'database_in_use'});
+  const busy=status();assert.equal(busy.status,1);assert.equal(JSON.parse(busy.stderr).error,'database_in_use');
+ }finally{active.close();}
  const first=spawnSync(process.execPath,args,{encoding:'utf8',windowsHide:true});
  assert.equal(first.status,0,first.stderr);
  const migrated=JSON.parse(first.stdout);

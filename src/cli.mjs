@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {canonical} from './runtime/auth-clock-value.mjs';
-import {importFirstPairingAuthorization,initializeStorage,migrateStorage,openStorage,StorageError} from './storage.mjs';
+import {importFirstPairingAuthorization,initializeStorage,inspectStorage,migrateStorage,StorageError} from './storage.mjs';
 import {capturePostgresSchedule,ScheduleCaptureError} from './postgres-schedule-capture.mjs';
 import {scheduleImport} from './postgres-schedule-import.mjs';
 import {startSeamer} from './server.mjs';
@@ -154,7 +154,7 @@ try{
  const importOptions=['--authorization-file','--controller-certificate','--seamer-certificate'];
  const capture=command==='capture-postgres-schedule';
  const importing=['import-postgres-schedule','import-sheets-schedule'].includes(command),readingImport=command==='get-schedule-import';
- if(!importing&&!readingImport&&!['capture-postgres-schedule','init-storage','migrate-storage','identity-status','import-first-pairing','start','contained-core-auth','contained-core-linux','contained-compose-linux','start-protected-ingress'].includes(command)||args.length%2)throw new Error('arguments');
+ if(!importing&&!readingImport&&!['capture-postgres-schedule','init-storage','migrate-storage','identity-status','storage-status','import-first-pairing','start','contained-core-auth','contained-core-linux','contained-compose-linux','start-protected-ingress'].includes(command)||args.length%2)throw new Error('arguments');
  const allowed=capture?['--psql','--service-file','--service']:['--data-dir',...(composeCore?['--bootstrap-policy','--ingress-profile','--clock-evidence-profile','--pairing-profile','--first-pairing-inbox','--reference-provider','--reference-capture']:containedLinux?['--host','--port','--bootstrap-policy','--clock-evidence-profile','--pairing-profile']:command==='start'||contained?['--host','--port','--pairing-profile',...(contained?supervisorOptions:[])]:ingress?['--ingress-profile']:command==='migrate-storage'?['--to-revision']:command==='import-first-pairing'?importOptions:[])];
  if(command==='init-storage')allowed.push('--to-revision');
  if(command==='start')allowed.push('--schedule-poll-profile');
@@ -174,7 +174,12 @@ try{
  }
  else if(command==='init-storage')emit({event:'storage_initialized',...initializeStorage(options['--data-dir'],options['--to-revision']),ready:false});
  else if(command==='migrate-storage')emit({event:'storage_migrated',...migrateStorage(options['--data-dir'],options['--to-revision']),ready:false});
- else if(command==='identity-status'){const storage=openStorage(options['--data-dir']);try{emit({event:'identity_status',...storage.identity,ready:false});}finally{storage.close();}}
+ else if(command==='identity-status')emit({event:'identity_status',...inspectStorage(options['--data-dir']),ready:false});
+ else if(command==='storage-status'){
+  // Compose 仅需要部署身份，不向管理进程返回请求代际。
+  const {authority,service_id,database_instance_id,schema_revision,maintenance_state}=inspectStorage(options['--data-dir']);
+  emit({event:'storage_status',authority,service_id,database_instance_id,schema_revision,maintenance_state,ready:false});
+ }
  else if(command==='import-first-pairing'){
   if(!importOptions.every(name=>options[name]&&path.isAbsolute(options[name])))throw new Error('arguments');
   const result=importFirstPairingAuthorization(options['--data-dir'],{bytes:readFirstPairingFile(options['--authorization-file'],32768),

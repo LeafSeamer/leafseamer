@@ -30,7 +30,9 @@ Linux 原生采集与 Controller 共用挂起及墙钟跳变检查。采集前�
 
 初始化以独占创建生成 Seamer 自己的 service_id、database_instance_id 和 request_epoch。SQLite 使用固定引擎、WAL、FULL 同步和外键。Schema 48 的服务连接允许 Suite 在业务写入期间只读复制。Schema 47 及以前的服务连接仍独占业务库。服务启动、迁移和本机配对导入通过受保护数据目录里的空文件 `seamer.sqlite.owner` 互斥。该文件可保留在目录中，进程退出时操作系统释放锁。数据目录的写权限仅授予受信任的服务和维护方。每次启动生成新 boot，重启保留稳定身份和未关闭的 boot 历史。数据库版本、迁移摘要或完整性异常时拒绝打开。
 
-普通CLI只监听回环地址。`GET /health/live` 表示进程存活；`GET /health/ready` 始终为503，区分认证时钟未就绪与业务尚未完成。普通HTTP没有初始化、登录、配对或自动化写入口。`identity-status` 是本机身份诊断，与服务启动共用实例锁。
+普通CLI只监听回环地址。`GET /health/live` 表示进程存活；`GET /health/ready` 始终为503，区分认证时钟未就绪与业务尚未完成。普通HTTP没有初始化、登录、配对或自动化写入口。停机后可用 `identity-status --data-dir ABSOLUTE_PATH` 查回服务身份和库版本。命令与服务启动共用实例锁，以只读连接核验业务库，保留原启动记录和执行保护状态。服务运行中返回 `database_in_use`。
+
+部署工具可使用 `storage-status --data-dir ABSOLUTE_PATH`。它执行同一停机检查，输出 `storage_status` 事件，仅返回服务类型、服务 ID、数据库实例 ID、库版本、维护状态和 `ready: false`，不返回请求代际。
 
 认证时钟代码和原生采样来自同一已固定Controller运行库源码，具体来源和字节摘要见 `runtime-inputs.json`；构建核对这些副本，更新须显式更换固定版本。Seamer在自己的进程采样、在自己的SQLite保存原件，不能使用远端tick。可信本机装配可向 `startSeamer` 提供认证资格提供者；普通CLI、环境变量和HTTP不能注入批准正文。缺环境批准保持unqualified，健康或采集失效锁存保护，重启不会恢复旧域资格。认证时钟可用仍不意味着业务可用。
 

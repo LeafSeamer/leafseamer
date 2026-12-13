@@ -153,8 +153,8 @@ function acquireServiceOwner(file){
  }
  catch(error){owner.close();throw error;}
 }
-function open(file,{serviceOwner=false,online=false}={}){
- const db=new Database(file,{fileMustExist:true,timeout:0});
+function open(file,{serviceOwner=false,online=false,readonly=false}={}){
+ const db=new Database(file,{fileMustExist:true,timeout:0,readonly});
  try{
   const [version,source]=db.prepare('SELECT sqlite_version(),sqlite_source_id()').raw().get();need(version===engine.version&&source===engine.source,'sqlite_engine_mismatch');
   pragma(db,'foreign_keys=ON');pragma(db,'trusted_schema=OFF');pragma(db,'recursive_triggers=ON');
@@ -398,6 +398,17 @@ export function importFirstPairingAuthorization(directory,input){
   const code=typeof error.code==='string'&&/^peer_pairing_[a-z_]+$/.test(error.code)?error.code:
    error.code==='SQLITE_BUSY'?'database_in_use':'first_pairing_import_failed';
   throw new StorageError(code);
+ }finally{db?.close();}
+}
+// 停机查回只读取同一事务内的身份及迁移原件，不建立服务启动域或执行恢复写入。
+export function inspectStorage(directory){
+ let db;
+ try{
+  db=open(filename(directory),{serviceOwner:true,online:true,readonly:true});
+  return db.transaction(()=>validate(db)).deferred();
+ }catch(error){
+  if(error instanceof StorageError)throw error;
+  throw new StorageError(error.code==='SQLITE_BUSY'?'database_in_use':'database_unavailable');
  }finally{db?.close();}
 }
 // 维护命令共享服务所有者锁，避免模拟一次启动或改变活动执行的保护状态。
