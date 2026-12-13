@@ -115,6 +115,8 @@ async function verifyRecovery({seamer,controller,frames,origin,ca,bearer,refresh
   expected_run_revision:pending.revision,proposal_ref:proposal.proposal_ref}});
  const choose={run_id,operation_id},context_id=resumeContext.context_id;
  const prepared=await awaitResult('恢复准备缺少真实回执',()=>request('prepare-recovery',{...choose,context_id}),value=>value.state==='receipts_observed');
+ // 取得准备回执后先隔离目标并选择授权证据。启动成功后才刷新运行观察、重核证据并开闸。
+ if(executeNew)assert.equal(await controller('prepareRecoveryTarget'),true);
  const {binding_ref}=await request('bind-recovery-execution',{...choose,context_id});
  const start={binding_ref,context_id};
  const started=await request('start-recovery-execution',{...choose,start},'202');
@@ -125,7 +127,8 @@ async function verifyRecovery({seamer,controller,frames,origin,ca,bearer,refresh
  if(executeNew){
   const target=await awaitResult('Controller 未报告恢复动作结果',()=>frames.find(frame=>
    frame.event==='automation-target-settled'||frame.event==='automation-target-failed'),Boolean);
-  assert.equal(target.event,'automation-target-settled',JSON.stringify(target));
+  assert.equal(target.event,'automation-target-settled',JSON.stringify(frames.filter(frame=>frame.event?.startsWith('automation-target'))
+   .map(({event,stage,present,code,reported_ms,remaining_ms})=>({event,stage,present,code,reported_ms,remaining_ms}))));
   // 派发与释放已完成，接下来的只读核验使用重新认证的身份。
   async function renewReader(){
    const fresh=await authenticateReviewer();
