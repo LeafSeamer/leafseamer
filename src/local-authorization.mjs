@@ -46,10 +46,11 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
  const isCancel=operation=>Number(service.schema_revision)>=55&&operation==='cancelScheduleImport';
  const displayOperations=new Set(['previewDisplayImport','applyDisplayImport']);
  if(Number(service.schema_revision)>=53){displayOperations.add('previewDisplayRollback');displayOperations.add('applyDisplayRollback');}
+ const isSettlement=operation=>Number(service.schema_revision)>=59&&operation==='settleRecoveryExecution';
  const resumeEnabled=Number(service.schema_revision)>=41;
- const privateHumanOperation=operation=>isCancel(operation)||privateApprovalOperation(operation)||operation===armOperation&&Number(service.schema_revision)>=14||
+ const privateHumanOperation=operation=>isSettlement(operation)||isCancel(operation)||privateApprovalOperation(operation)||operation===armOperation&&Number(service.schema_revision)>=14||
   scheduleEnabled&&scheduleOperations.has(operation)||displayEnabled&&displayOperations.has(operation)||resumeEnabled&&operation===resumeOperation;
- const permissionFor=operation=>isCancel(operation)?'schedule.import':operation===armOperation?'run.arm':operation===resumeOperation?'run.resume':privateApprovalOperation(operation)?(operation===revokeOperation?'run.approval.revoke':'run.approve'):
+ const permissionFor=operation=>isCancel(operation)?'schedule.import':operation===armOperation?'run.arm':(operation===resumeOperation||isSettlement(operation))?'run.resume':privateApprovalOperation(operation)?(operation===revokeOperation?'run.approval.revoke':'run.approve'):
   displayOperations.has(operation)?'schedule.edit':scheduleOperations.get(operation)??adapter.describe('seamer',operation).extensions['x-permission'];
  const inside=()=>need(isOpen()&&db.open&&db.inTransaction,'transaction');
  const writer=work=>{need(isOpen()&&db.open&&!db.inTransaction,'closed');return db.transaction(work).immediate();};
@@ -109,7 +110,7 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
   need(s.principal_kind==='human','human');recheck(authentication,found,true);
   const authentication_evidence={snapshot_id:s.snapshot_id,issuer_revision:s.issuer_revision,issuer_service_id:found.value.issuer_service_id,
    snapshot_digest:digest(s),recent_authentication:found.value.recent_authentication,grant_ref:ref(found.grant),authorization_digest:proof.authorization_digest};
-  if(operation_id===armOperation||operation_id===resumeOperation&&Number(service.schema_revision)>=42){
+  if(isSettlement(operation_id)||operation_id===armOperation||operation_id===resumeOperation&&Number(service.schema_revision)>=42){
    need(uuid(found.value.token_id),'arm_token');
    authentication_evidence.credential={issuer_service_id:found.value.issuer_service_id,token_id:found.value.token_id,session_id:s.session_id,
     session_revision:s.session_revision,credential_id:s.credential_id,policy_revision:s.policy_revision,scope_digest:s.scope_digest,
@@ -136,7 +137,8 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
   const starts=Number(service.schema_revision)>=44?db.prepare('SELECT count(*) FROM automation_recovery_start WHERE context_id=?').pluck().get(contextId):0;
   const display=displayEnabled&&displayOperations.has(operation)?db.prepare('SELECT count(*) FROM schedule_display_request WHERE context_id=?').pluck().get(contextId):0;
   const cancellations=isCancel(operation)?db.prepare('SELECT count(*) FROM schedule_import_cancellation WHERE context_id=?').pluck().get(contextId):0;
-  return cancellations+draft+approvals+runs+proposals+runApprovals+revocations+eventApprovals+preflights+arms+schedules+recoveries+preparations+bindings+starts+display;
+  const settlements=isSettlement(operation)?db.prepare("SELECT count(*) FROM automation_recovery_execution_commit WHERE json_extract(body_jcs,'$.settlement.authorization.context_id')=?").pluck().get(contextId):0;
+  return settlements+cancellations+draft+approvals+runs+proposals+runApprovals+revocations+eventApprovals+preflights+arms+schedules+recoveries+preparations+bindings+starts+display;
  }
  function assertContextCapacity(proof){
   inside();const row=db.prepare('SELECT body_jcs,digest FROM local_request_context WHERE context_id=?').raw().get(proof.context_id);need(row,'context');
@@ -208,8 +210,8 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
    });
   },
   createRequestContext(handle,request){
-   const resume=request.operations?.length===1&&request.operations[0]===resumeOperation;
-   return issueContext(handle,request,resume?resumeOperation:null);
+   const single=request.operations?.length===1?request.operations[0]:null;
+   return issueContext(handle,request,single===resumeOperation||isSettlement(single)?single:null);
   },
   createRunApprovalContext(handle,options){
    need(fields(options,['ttl_ms','max_unique_requests']),'request');
@@ -227,6 +229,10 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
    need(fields(options,['ttl_ms','max_unique_requests']),'request');
    return issueContext(handle,{...options,audience:service.service_id,selection,operations:[armOperation]},armOperation);
   },
+  ...(Number(service.schema_revision)>=59&&{createSettlementContext(handle,options){
+   need(fields(options,['ttl_ms','max_unique_requests']),'request');
+   return issueContext(handle,{...options,audience:service.service_id,selection,operations:['settleRecoveryExecution']},'settleRecoveryExecution');
+  }}),
   ...(resumeEnabled&&{createResumeRunContext(handle,options){
    need(fields(options,['ttl_ms','max_unique_requests']),'request');
    return issueContext(handle,{...options,audience:service.service_id,selection,operations:[resumeOperation]},resumeOperation);
@@ -283,7 +289,7 @@ export function localAuthorization({db,service,bootId,isOpen,clock,receiver,issu
    const row=db.prepare('SELECT body_jcs,digest FROM local_request_context WHERE context_id=?').raw().get(id);need(row,'context');const stored=decode(row[0],row[1]);
    authorized(handle,'request.create');
    const {found,original}=context(handle,id,stored.context.operations[0]),result=original.context;
-   if(resumeEnabled&&result.operations.length===1&&result.operations[0]===resumeOperation){
+   if(result.operations.length===1&&(resumeEnabled&&result.operations[0]===resumeOperation||isSettlement(result.operations[0]))){
     need(found.value.snapshot.principal_kind==='human','human');recheck(handle,found,true);
    }else allowed(result.operations,handle);
    return result;

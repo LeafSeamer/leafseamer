@@ -6,8 +6,8 @@ import {TLSSocket} from 'node:tls';
 import {createHttpAdapter} from './sdk/http.mjs';
 import {contractSelection as selection} from './sdk/index.mjs';
 import {canonical,fields,same,digest} from './runtime/auth-clock-value.mjs';
-const supported=new Set(['createRequestContext','createDefinition','getDraft','updateDraft','updateDefinitionMetadata','lookupAutomationRequest','publishDefinition','getDefinitionVersion','getPublishedArtifact','getCompiledProgram','getIndependenceProof','queryBindingCandidate','approveDefinitionBindings','getBindingApproval','revokeBindingApproval','lookupBindingApproval','createRun','getRun','getExecutionStep','getRecoveryReview','resumeRun','lookupReviewedRecovery','getActivationSlot']);
-const protectedWrites=new Set(['publishDefinition','approveDefinitionBindings','revokeBindingApproval','resumeRun']);
+const supported=new Set(['createRequestContext','createDefinition','getDraft','updateDraft','updateDefinitionMetadata','lookupAutomationRequest','publishDefinition','getDefinitionVersion','getPublishedArtifact','getCompiledProgram','getIndependenceProof','queryBindingCandidate','approveDefinitionBindings','getBindingApproval','revokeBindingApproval','lookupBindingApproval','createRun','getRun','getExecutionStep','getRecoveryReview','resumeRun','lookupReviewedRecovery','reviewRecoverySettlement','settleRecoveryExecution','lookupRecoverySettlement','getActivationSlot']);
+const protectedWrites=new Set(['publishDefinition','approveDefinitionBindings','revokeBindingApproval','resumeRun','settleRecoveryExecution']);
 function reservationView({operation}){
  const {run_id,operation_id,new_execution_id,committed_run_revision,committed_slot_revision,request_digest,context_id,state}=operation;
  return {run_id,operation_id,prior_execution_id:operation.source_execution_ref.object_id,new_execution_id,committed_run_revision,committed_slot_revision,context_id,request_digest,state};
@@ -56,6 +56,10 @@ const runApprovalRequests=new Map([
  ['preview-recovery',['run_id','execution_id','expected_revision']],
  ['get-recovery-preview',['run_id','preview_ref']],
  ['revalidate-recovery-preview',['run_id','preview_ref']],
+ ['create-settlement-context',['ttl_ms','max_unique_requests']],
+ ['lookup-settlement',['run_id','context_id','idempotency_key']],
+ ['review-settlement',['run_id','execution_id','expected_revision','context_id']],
+ ['confirm-settlement',['run_id','execution_id','expected_revision','context_id','review_digest','idempotency_key']],
  ['create-resume-context',['ttl_ms','max_unique_requests']],
  ['resume',['run_id','reservation']],
  ['get-recovery-operation',['run_id','operation_id']],
@@ -211,6 +215,10 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    case 'preview-recovery':return runs.previewRecovery(handle,request.run_id,request.execution_id,request.expected_revision);
    case 'get-recovery-preview':return runs.getRecoveryPreview(handle,request.run_id,request.preview_ref);
    case 'revalidate-recovery-preview':return runs.revalidateRecoveryPreview(handle,request.run_id,request.preview_ref);
+   case 'create-settlement-context':return authorization.createSettlementContext(handle,request);
+   case 'lookup-settlement':return runs.lookupSettlement(handle,request);
+   case 'review-settlement':return runs.reviewedSettlement(handle,request);
+   case 'confirm-settlement':return runs.reviewedSettlement(handle,request,{review_digest:request.review_digest,idempotency_key:request.idempotency_key});
    case 'create-resume-context':return authorization.createResumeRunContext(handle,request);
    case 'resume':return runs.resumeRun(handle,request.run_id,request.reservation);
    case 'get-recovery-operation':return runs.getRecoveryOperation(handle,request.run_id,request.operation_id);
@@ -319,6 +327,7 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
     body.operation==='inspect-recovery-evidence'&&!runs.inspectRecoveryEvidence||
     body.operation==='observe-recovery-protection'&&!runs.observeRecoveryProtection||
     body.operation==='preflight-recovery'&&!runs.preflightRecovery||
+    ['create-settlement-context','review-settlement','confirm-settlement','lookup-settlement'].includes(body.operation)&&!runs.reviewedSettlement||
     recoveryPreviewOperations.has(body.operation)&&!runs.previewRecovery||
     recoveryOperations.has(body.operation)&&!runs.resumeRun||
     preparationOperations.has(body.operation)&&!runs.prepareRecovery||
@@ -397,6 +406,22 @@ export async function startDraftHttp({host='127.0.0.1',port=0,cert,key,bindingId
    }else if(op==='getRun'){
     const id=request.parameters.path.run_id;
     result=runs.get(handle,id);confirm=()=>{if(!same(result,runs.get(handle,id)))fail('run_integrity');};
+   }else if(op==='reviewRecoverySettlement'){
+    if(!runs?.reviewedSettlement)fail('run_unavailable');
+    const {run_id}=request.parameters.path;
+    const review=await runs.reviewedSettlement(handle,{run_id,...body});
+    const {execution_id,run_revision,review_digest,business_state_before,business_state_after}=review;
+    result={run_id,execution_id,run_revision,review_digest,business_state_before,business_state_after,
+     steps:review.steps.map(({step_id,decision,evidence_digest})=>({step_id,decision,evidence_digest,
+      release_digest:review.resources.find(step=>step.step_id===step_id)?.resource.resource_commit_ref.digest??null}))};
+   }else if(op==='settleRecoveryExecution'){
+    if(!runs?.reviewedSettlement)fail('run_unavailable');
+    const {run_id}=request.parameters.path,{context,execution_id,expected_revision,review_digest}=body;
+    result=await runs.reviewedSettlement(handle,{run_id,execution_id,expected_revision,context_id:context.context_id},
+     {review_digest,idempotency_key:context.idempotency_key});
+   }else if(op==='lookupRecoverySettlement'){
+    if(!runs?.lookupSettlement)fail('run_unavailable');
+    result=runs.lookupSettlement(handle,{run_id:request.parameters.path.run_id,...body});
    }else if(op==='resumeRun'){
     if(!runs?.confirmReviewedRecovery)fail('run_unavailable');
     const {run_id}=request.parameters.path;

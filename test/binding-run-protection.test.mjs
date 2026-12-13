@@ -25,7 +25,7 @@ const {startScheduleMonitor}=await import(pathToFileURL(path.join(packageRoot,'d
 const {automationPublicationStore}=await import(pathToFileURL(path.join(packageRoot,'dist','automation-publication-store.mjs')));
 const {openInstalledPublicationPolicy}=await import(pathToFileURL(path.join(packageRoot,'dist','trusted-pairing-profile.mjs')));
 const {snapshotIngestStore}=await import(pathToFileURL(path.join(packageRoot,'dist','snapshot-ingest-store.mjs')));
-const {reconcileInbox}=await import(pathToFileURL(path.join(packageRoot,'dist','reconcile-inbox.mjs')));
+const {reconcileInbox,settlementReconnectMatches}=await import(pathToFileURL(path.join(packageRoot,'dist','reconcile-inbox.mjs')));
 const {authenticationClockStore}=await import(pathToFileURL(path.join(packageRoot,'dist','runtime','auth-clock-store.mjs')));
 const {startAuthenticationClock}=await import(pathToFileURL(path.join(packageRoot,'dist','runtime','auth-clock.mjs')));
 const {runApprovalStore}=await import(pathToFileURL(path.join(packageRoot,'dist','run-approval-store.mjs')));
@@ -222,6 +222,55 @@ function inputFor(registration){
  return {authority_id:publisher.authority_service_id,registration_ref:{id:original.registration_id,revision:original.revision,digest:digest(original)},
   schema_ref:{id:'fixture',revision:'1',digest:digest('unrelated schema')}};
 }
+
+test('仅结算重连接受原来源，拒绝替换登记、快照和变化的事件前沿',t=>{
+ const registration=eventRegistration(),inputs=[{...inputFor(registration),source:'event',binding_id:id()}];
+ const f=setup(t,{revision:'59',withoutActions:true}),boot=f.store.serviceBootId,service={...f.identity,schema_revision:'59'};
+ f.store.close();
+ inspect(f.dir,db=>{
+  db.pragma('foreign_keys=ON');
+  const stream=eventStream(db,service,boot,registration,null,true);
+  try{
+   stream.append('1');
+   const open=bootId=>snapshotIngestStore({db,service,bootId,isOpen:()=>db.open});
+   const restarted=open(id()),expected=db.transaction(()=>open(boot).resolveAutomationSourcesInTransaction(inputs))();
+   assert.equal(expected[0].state,'synchronized');
+   const matches=db.transaction((value=inputs,original=expected)=>restarted.matchesSettlementSourcesInTransaction(value,boot,original));
+   assert.equal(matches(),true);
+   assert.equal(db.transaction(()=>restarted.resolveAutomationSourcesInTransaction(inputs))()[0].state,'baseline_required');
+   assert.equal(matches([{...inputs[0],...inputFor(eventRegistration())}]),false);
+   const other=structuredClone(expected);
+   other[0].source.baseline_ref.snapshot_ref.snapshot_id=id();
+   assert.equal(matches(inputs,other),false);
+   stream.append('2');
+   assert.equal(matches(),false);
+  }finally{stream.close();}
+ });
+});
+
+test('仅结算重连要求新启动域检查点、两端 ACK 和无缺口游标',t=>{
+ // 单独构造缺行的收件箱，生产库的不可变触发器不允许删除中间帧。
+ const db=new Database(':memory:');t.after(()=>db.close());
+ db.exec('CREATE TABLE subscription_reconcile_inbox(apply_id TEXT,cursor INTEGER PRIMARY KEY,receiver_boot_id TEXT,connection_generation TEXT,body_jcs TEXT,body_digest TEXT)');
+ const baseline={apply_id:id(),snapshot_ref:{snapshot_id:id()}},previous=id(),boot=id();
+ const ready={entry_kind:'sync.ready',payload:{baseline_snapshot_id:baseline.snapshot_ref.snapshot_id}};
+ const insert=(cursor,generation,receiver)=>db.prepare('INSERT INTO subscription_reconcile_inbox VALUES(?,?,?,?,?,?)')
+  .run(baseline.apply_id,cursor,receiver,generation,canonical(ready),digest(ready));
+ const prior={state:'ready',connection_generation:'1',ack_cursor:'1',ack_payload_digest:digest(ready).slice(7)};
+ const current={...prior,connection_generation:'3',ack_cursor:'3'};
+ const matches=db.transaction((before=prior,after=current,ref=baseline,receiver=boot)=>settlementReconnectMatches(db,ref,previous,receiver,before,after));
+ insert(1,'1',previous);insert(3,'3',boot);
+ assert.equal(matches(),false);
+ insert(2,'2',id());
+ assert.equal(matches(),true);
+ assert.equal(matches(prior,current,baseline,id()),false);
+ assert.equal(matches(prior,current,{...baseline,snapshot_ref:{snapshot_id:id()}}),false);
+ assert.equal(matches({...prior,ack_payload_digest:digest('other').slice(7)}),false);
+ for(const change of [{state:'unavailable'},{connection_generation:'1'},{ack_cursor:'1'},{ack_payload_digest:digest('other').slice(7)}])
+  assert.equal(matches(prior,{...current,...change}),false);
+ insert(4,'4',boot);
+ assert.equal(matches(),false);
+});
 
 test('显式启用触发索引和决定后，摄取、全部匹配运行及原重投结果原子封存',async t=>{
  const registration=eventRegistration(),triggerBinding=inputFor(registration);
@@ -445,6 +494,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
  ['恢复延时在原窗口释放直接后继','46',null,'validated','recovery_delay'],
  ['恢复延时达到截止时保护且不提交后继','46',null,'validated','recovery_delay_late'],
  ['恢复结算原子提交目标状态并释放活动执行','47',null,'validated','recovery_settle_success'],
+ ['人员审阅迟到成功并仅结算原执行','59',null,'validated','recovery_settle_person'],
  ['恢复窗口到期立即保护，迟到成功只归档','47',null,'validated','recovery_settle_window_closed'],
  ['恢复结算槽释放失败时回滚且保留终态','47',null,'validated','recovery_settle_rollback'],
  ['人员一次确认审阅计划并通过原上下文查回预留','47',null,'validated','recovery_settle_reconcile'],
@@ -559,7 +609,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
    publicationBindingsCurrentInTransaction:()=>true,
    authority:{authorizeInTransaction({operation_id,definition_id,context_id}){
     if(operation_id==='getRun'&&!executionReadAllowed)throw Object.assign(new Error('read denied'),{code:'local_authorization_denied'});
-    if(operation_id==='resumeRun'&&!resumeAllowed)throw Object.assign(new Error('resume denied'),{code:'local_authorization_denied'});
+    if(['resumeRun','settleRecoveryExecution'].includes(operation_id)&&!resumeAllowed)throw Object.assign(new Error('resume denied'),{code:'local_authorization_denied'});
     return {operation_id,definition_id,context_id,scope,
      request_epoch:f.identity.request_epoch,actor:{...actor,principal_kind:principalKind},authorization_digest:digest(authEvidence),authentication_evidence:authEvidence};},
    lookupInTransaction(){return {scope,request_epoch:f.identity.request_epoch,actor:{...actor,principal_kind:principalKind}};},
@@ -809,6 +859,13 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
      assert.deepEqual(request,sentCommand);terminalReads++;
      return {adjudication:savedAdjudication,terminal:terminalReply};
     },resource(_binding,socket,request){
+     if(commandCase==='recovery_settle_person'&&request.action.execution_ref.revision==='2'){
+      const {adjudication,terminal}=commands.result(_binding,socket,request);
+      const [released]=terminal.state.resource_evidence_refs;
+      return {adjudication,terminal,resource:{format:'leafseamer.automation-command-resource/1',status:'released',
+       record_ref:terminal.record_ref,state_ref:terminal.state_ref,resolution_ref:null,resource_evidence_refs:[released],
+       hold_ref:{...released,id:'hold-'+request.action.step_id},resource_commit_ref:{...released,id:'release-'+request.action.step_id}}};
+     }
      assert.equal(socket.authorized,true);
      assert.deepEqual(request,sentCommand);
      return resourceReply();
@@ -1099,12 +1156,15 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
      let busy=null;
      const poll=async condition=>{
        const until=performance.now()+5000;
-       while(performance.now()<until){
-        const current=runs.getExecution(null,decision.execution_id);
+       let current;
+       do{
+        current=runs.getExecution(null,decision.execution_id);
         if(condition(current))return current;
         await wait(10);
-       }
-       assert.fail('本机执行没有推进到预期状态');
+       }while(performance.now()<until);
+       assert.fail('本机执行没有推进到预期状态 '+JSON.stringify({protection:current.protection,
+        prepared:current.steps.map(step=>Boolean(step.prepared_parameters)),
+        submissions:current.steps.map(step=>step.submission?.state??null)}));
      };
      async function checkParameters(current){
       const {ready,prepared_parameters}=current.steps.at(-2);
@@ -1695,7 +1755,7 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
              assert.equal(recoveryCommandCalls,2);
             }
            }
-           if(commandCase==='recovery_settle_window_closed'){
+           if(['recovery_settle_window_closed','recovery_settle_person'].includes(commandCase)){
             lateRecoveryTime=BigInt(start.eligible_before_ns);
             const current=await poll(value=>value.protection==='recovery_start_window_closed');
             assert.equal(current.completion,null);
@@ -1710,6 +1770,60 @@ for(const [label,schema_revision,delayCase=null,parameterCase=null,commandCase=n
             assert.equal(recoveryCommandCalls,2);
             assert.deepEqual((await startExecution()).body,starts[0].body);
             assert.equal(recoveryCommandCalls,2);
+            if(commandCase==='recovery_settle_person'){
+             const newContext=id(),subject=db.prepare('SELECT subject_id FROM local_request_context WHERE context_id=?').pluck().get(contextId);
+             const body={context:{operations:['settleRecoveryExecution']}};
+             db.prepare('INSERT INTO local_request_context VALUES(?,?,?,?,?)').run(newContext,subject,boot,canonical(body),digest(body));
+             const request={run_id:run.run_id,execution_id:operation.new_execution_id,expected_revision:start.run_revision,context_id:newContext};
+             assert.equal((await httpsRead(request,'review-settlement')).status,403);
+             authEvidence.recent_authentication={not_before:new Date(Number(lateRecoveryTime/1000000n)).toISOString()};
+             const review=await httpsRead(request,'review-settlement');
+             assert.equal(review.status,200,JSON.stringify({review,failures}));
+             assert.equal(review.body.result.resources.length,2);
+             const context={context_id:newContext,idempotency_key:id()},path={run_id:run.run_id};
+             const headers={Origin:browserOrigin,Authorization:'Bearer v1.'+id()+'.'+'A'.repeat(43)};
+             const client=publicRunClient(app,ca,headers,h=>{if(h['x-csrf-token'])headers['x-csrf-token']=h['x-csrf-token'];});
+             const publicReview=await client.call('reviewRecoverySettlement',{path,body:{
+              execution_id:request.execution_id,expected_revision:request.expected_revision,context_id:newContext}});
+             assert.equal(publicReview.status,'200',JSON.stringify({publicReview,failures}));
+             assert.deepEqual(publicReview.body.steps.map(step=>step.release_digest!==null),[true,false,true]);
+             const confirmation={execution_id:request.execution_id,expected_revision:request.expected_revision,context,
+              review_digest:publicReview.body.review_digest};
+             const confirm=(body=confirmation)=>client.call('settleRecoveryExecution',{path,body});
+             assert.equal((await confirm()).status,'403');
+             const {operations,context_id,...base}=publicContext;
+             const settlementContext={...base,context_id:newContext,operations:['settleRecoveryExecution']};
+             Object.assign(publicContext,settlementContext);
+             try{
+              const issued=await client.call('createRequestContext',{body:{audience:assembly.service.service_id,selection:contractSelection,
+               operations:['settleRecoveryExecution'],ttl_ms:60000,max_unique_requests:1}});
+              assert.equal(issued.status,'201',JSON.stringify({issued,failures}));
+              assert.equal((await confirm({...confirmation,review_digest:digest('changed')})).status,'409');
+              transportChanged=true;
+              assert.equal((await confirm()).status,'409');
+              transportChanged=false;
+              sourceChanged=true;
+              assert.equal((await confirm()).status,'409');
+              sourceChanged=false;
+              resumeAllowed=false;
+              assert.equal((await confirm()).status,'403');
+              resumeAllowed=true;
+              const [one,two]=await Promise.all([confirm(),confirm()]);
+              assert.equal(one.status,'200',JSON.stringify({one,failures}));
+              assert.deepEqual(two.body,one.body);
+              resumeAllowed=false;
+              const lookup=await client.call('lookupRecoverySettlement',{path,body:context});
+              assert.deepEqual(lookup.body.result,one.body);
+              resumeAllowed=true;
+              assert.deepEqual(one.body.business_state,{state_id:'live',revision:'2'});
+              assert.equal(runs.get(null,run.run_id).revision,one.body.run_revision);
+             }finally{Object.assign(publicContext,{operations,context_id});}
+             const finished=runs.get(null,run.run_id);
+             assert.equal(finished.lifecycle,'paused');
+             assert.equal(finished.active_execution_id,null);
+             assert.equal(recoveryCommandCalls,2);
+             assert.deepEqual(await startExecution(),starts[0]);
+            }
             return;
            }
            if(settling&&delayRecovery)await poll(()=>settlementObservedBeforeTerminal);

@@ -683,3 +683,7 @@ product11 的 `GET /api/v1/runs/{run_id}/executions/{execution_id}/recovery-revi
 
 
 人员审阅后可使用 `POST /api/v1/runs/{run_id}/resume` 确认恢复。请求携带原执行标识、运行修订、`review_digest` 和定向令牌对应的 `resumeRun` 上下文及 CSRF 凭据。Seamer 在点击后签发限时预览，对比全部依据与人员授权，重核成功后原子预留新执行。HTTP 202 返回预留回执。原运行继续暂停。以同一人员的 `run.read` 和 `request.read` 权限调用 `POST /api/v1/runs/{run_id}/recovery-reservations/lookup`，提交原上下文标识和幂等键即可查原。
+
+对恢复窗口已关闭、成功和释放证据齐全的原执行，人员重新登录后可在工作台选择「重新审阅结算」。逐步核对成功和释放证据及业务状态变化后，选择「仅提交业务状态」。Seamer 在同一事务中重核当前授权、原执行和审阅摘要，记录一次结算回执，运行继续暂停。回包缺失时可用「查询结算回执」查回原结果。此功能要求显式采用 Seamer 库修订 59。
+
+Seamer 重启后，由近期认证且具备双方 `auth.manage` 权限的人员通过上文的本机来源订阅入口，用原 `request_id`、`consumer_id` 和 `scope` 调用 `connect`。核对原订阅和 `apply_id`，等待 `transport_ready` 为真，再重新审阅。Seamer 核对原登记、快照、事件前沿、两端 ACK 和新连接检查点。游标断档、来源发生变化或审阅后连接再次更换时，确认会被拒绝。续接仅用于核实原执行，不能延长原期限、恢复事件年龄资格或重发命令。

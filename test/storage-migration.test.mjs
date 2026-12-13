@@ -104,7 +104,7 @@ test('安装包当前版本并发初始化只发布一个完整实例',async t=>
  assert.equal(JSON.parse(failure.stderr).error,'database_already_exists');
  assert.equal(created.event,'storage_initialized');
  assert.equal(created.ready,false);
- assert.ok(Number(created.schema_revision)>=58);
+ assert.ok(Number(created.schema_revision)>=59);
  assert.deepEqual(fs.readdirSync(dir),['seamer.sqlite']);
  const status=await promisify(execFile)(process.execPath,[cli,'identity-status','--data-dir',dir]);
  assert.deepEqual(JSON.parse(status.stdout),{...created,event:'identity_status'});
@@ -128,7 +128,7 @@ test('安装包当前版本显式升级保留非空库身份、草稿及原迁�
  const first=spawnSync(process.execPath,args,{encoding:'utf8',windowsHide:true});
  assert.equal(first.status,0,first.stderr);
  const migrated=JSON.parse(first.stdout);
- assert.ok(Number(migrated.schema_revision)>=58);
+ assert.ok(Number(migrated.schema_revision)>=59);
  assert.deepEqual(migrated,{...identity,schema_revision:migrated.schema_revision,event:'storage_migrated',ready:false});
  const after=originals(dir);
  assert.deepEqual(after.schema_migration.slice(0,before.schema_migration.length),before.schema_migration);

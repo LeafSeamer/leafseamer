@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import {canonical,digest,same} from './runtime/auth-clock-value.mjs';
 import {checked,need} from './automation-publication.mjs';
-import {readReceiveCursor} from './reconcile-inbox.mjs';
+import {readReceiveCursor,settlementReconnectMatches} from './reconcile-inbox.mjs';
 import {assertRunGrantParameters,constrainRunTargets} from './run-approval-parameters.mjs';
 import {peerScope,proposalTarget,proposalWindowEnd} from './runtime/peer-run-approval-proposal.mjs';
 import {runApprovalStore} from './run-approval-store.mjs';
@@ -36,7 +36,7 @@ const utc=value=>{
  return BigInt(millis)*1000000n;
 };
 
-export function automationRunStore({db,service,bootId,isOpen,authority,publications,schedules=null,armAdmissionPolicy,eventAgePolicy=null,publicationBindingsCurrentInTransaction,publicationBindingRevocationInTransaction,resolveAutomationSourcesInTransaction,prepareSourceTransport,resolveDeviceActionsInTransaction,prepareRunActionObservations,prepareServiceApproval,authorizeControllerPeerInTransaction,prepareEndorsement,currentPairingInTransaction,sendApprovalProtection,observeApprovalProtection,readRevokedEndorsement,authorizeEndorsementSender,sendArmPreparation,lookupArmPreparation,observeArmPreparation,sendRecoveryPreparation,lookupRecoveryPreparation,observeRecoveryPreparation,readRecoveryDispatchOrigin,submitAutomationCommand,lookupAutomationCommand,readAutomationCommandResult,readAutomationCommandResource}){
+export function automationRunStore({db,service,bootId,isOpen,authority,publications,schedules=null,armAdmissionPolicy,eventAgePolicy=null,publicationBindingsCurrentInTransaction,publicationBindingRevocationInTransaction,resolveAutomationSourcesInTransaction,matchesSettlementSourcesInTransaction,prepareSourceTransport,resolveDeviceActionsInTransaction,prepareRunActionObservations,prepareServiceApproval,authorizeControllerPeerInTransaction,prepareEndorsement,currentPairingInTransaction,sendApprovalProtection,observeApprovalProtection,readRevokedEndorsement,authorizeEndorsementSender,sendArmPreparation,lookupArmPreparation,observeArmPreparation,sendRecoveryPreparation,lookupRecoveryPreparation,observeRecoveryPreparation,readRecoveryDispatchOrigin,submitAutomationCommand,lookupAutomationCommand,readAutomationCommandResult,readAutomationCommandResource}){
  const scope=Object.freeze({authority_service_id:service.service_id,database_instance_id:service.database_instance_id});
  const writer=work=>{
   need(isOpen()&&db.open&&!db.inTransaction&&Number(service.schema_revision)>=5,'run_unavailable');
@@ -2035,6 +2035,142 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    verify(clock);
   });
  }
+ function settlementReceipt({body,digest}){
+  return {run_id:body.run_id,execution_id:body.execution_ref.object_id,run_revision:body.run_revision_after,
+   business_state:body.business_state_after,commit_digest:digest};
+ }
+ function settlementByKey(key){
+  const row=db.prepare("SELECT execution_id FROM automation_recovery_execution_commit WHERE json_type(body_jcs,'$.settlement')='object' AND json_extract(body_jcs,'$.settlement.request_key')=?").pluck().get(key);
+  return row?recoveryCommits.read(row):null;
+ }
+ function lookupSettlement(authentication,{run_id,context_id,idempotency_key}){
+  for(const id of [run_id,context_id,idempotency_key])checked('LifecycleId',id);
+  return writer(()=>{
+   const reader=visibleRecovery(authentication,run_id),operation_id='settleRecoveryExecution';
+   const proof=authority.lookupInTransaction({authentication,context_id,operation_id});
+   need(same(reader.actor,proof.actor)&&same(proof.scope,scope)&&proof.request_epoch===service.request_epoch,'run_authorization_changed');
+   const saved=settlementByKey(requestIdentity(proof,idempotency_key,operation_id));
+   need(!saved||saved.body.run_id===run_id&&saved.body.settlement.authorization.context_id===context_id,'run_recovery_operation_conflict');
+   return {result:saved?settlementReceipt(saved):null};
+  });
+ }
+ // 该操作只读取原命令的释放原件；确认与业务提交在同一写事务中完成。
+ async function reviewedSettlement(authentication,{run_id,execution_id,expected_revision,context_id},confirmation=null){
+  for(const id of [run_id,execution_id,context_id])checked('LifecycleId',id);
+  checked('LifecycleRevision',expected_revision);
+  const operationId='settleRecoveryExecution';
+  if(confirmation){
+   checked('LifecycleDigest',confirmation.review_digest);
+   checked('LifecycleId',confirmation.idempotency_key);
+  }
+  function access(){
+   const reader=visibleRecovery(authentication,run_id);
+   const proof=authorize(authentication,operationId,reader.definition_id,context_id);
+   need(same(reader.actor,proof.actor)&&proof.authentication_evidence?.credential,'local_authorization_human');
+   return proof;
+  }
+  const requestKey=proof=>requestIdentity(proof,confirmation.idempotency_key,operationId);
+  function prior(proof){
+   if(!confirmation)return null;
+   const saved=settlementByKey(requestKey(proof));
+   if(!saved)return null;
+   need(saved.body.execution_ref.object_id===execution_id&&saved.body.run_id===run_id&&saved.body.run_revision_before===expected_revision&&
+    saved.body.settlement.review_digest===confirmation.review_digest&&saved.body.settlement.authorization.context_id===context_id,'run_recovery_operation_conflict');
+   return settlementReceipt(saved);
+  }
+  function capture(proof){
+   const value=readRecoveryDispatch(execution_id);
+   need(value?.execution.run_id===run_id&&!value.completion&&value.protection==='recovery_start_window_closed','run_recovery_execution_conflict');
+   const {source,recovery,started,execution_ref,registration}=value,{start,start_ref}=started;
+   const {run,approval}=recoveryPreparationState(recovery),slot=slotFor(run.definition_id);
+   need(run.lifecycle==='paused'&&!run.dispatch_eligible&&run.active_execution_id===execution_id&&
+    run.active_operation_id===recovery.operation.operation_id&&run.revision===expected_revision&&run.revision===start.run_revision&&
+    run.arm_generation===start.arm_generation&&same(start.approval_ref,approval.approval_ref)&&!approvals.armRevocationLatch(start.approval_ref)&&
+    slot.revision===source.activation_slot_revision&&slot.active_run_id===run_id&&same(run.business_state,source.business_state)&&
+    same(run.artifact_ref,source.artifact_ref),'run_recovery_execution_conflict');
+   need(proof.authentication_evidence.recent_authentication&&utc(proof.authentication_evidence.recent_authentication.not_before)>=BigInt(start.eligible_before_ns),'local_authorization_recent');
+   const {snapshot}=recoveryPreviews.read(recovery.operation.preview_ref).preview;
+   const dependencies=readDependencies(run),inputs=dependencies.body.dependencies.inputs;
+   const expected=snapshot.sources.map(({transport,...source})=>source);
+   const currentSources=resolveAutomationSourcesInTransaction(inputs);
+   need(same(snapshot.business_state,run.business_state)&&snapshot.latch_set_digest===digest(run.pause_latches)&&
+    snapshot.unresolved_latch_ids.length===0&&dependencies.digest===snapshot.dependency_digest&&
+    snapshot.sources.every(hasCurrentSourceContinuity)&&
+    (start.service_boot_id===bootId?same(currentSources,expected):
+     matchesSettlementSourcesInTransaction(inputs,start.service_boot_id,expected)),
+    'run_recovery_preview_changed');
+   const steps=recoveryCompletionEvidence(value.steps);
+   need(steps,'run_recovery_ineligible');
+   const commands=value.steps.filter(({plan})=>plan.payload.kind==='action').map(({plan,item,source_step,submission})=>{
+    if(item.decision==='retain_success')submission=source_step.submission;
+    const {controller_scope,device_action}=plan.payload.binding.target;
+    need(submission?.adjudication?.decision==='accepted'&&submission.terminal.state.effect_status==='verified'&&
+     submission.terminal.state.resource_status==='clear'&&submission.terminal.state.resource_evidence_refs.length,'run_recovery_ineligible');
+    const pair=currentPairingInTransaction(submission.body.pairing_ref);
+    need(same(pairingReference(pair),submission.body.pairing_ref),'run_recovery_preview_changed');
+    return {step_id:plan.step_id,controller_scope,device_id:device_action.device_id,submission};
+   });
+   const pairs=registration.plans.map(plan=>pairingReference(armPlanPair(plan)));
+   return {snapshot,currentSources,commands,run,source,recovery,steps,execution_ref,start_ref,start,pairs,slot};
+  }
+  const initial=writer(()=>{
+   const proof=access(),receipt=prior(proof);
+   return receipt?{receipt}:{proof,basis:capture(proof),sample:authority.runApprovalTimeInTransaction()};
+  });
+  if(initial.receipt)return initial.receipt;
+  const {basis,sample}=initial;
+  const publication=publications.prepareExecutionProgram(basis.run.definition_id,basis.run.definition_version);
+  const [observed,transports]=await Promise.all([inBatches(basis.commands,command=>{
+   const {pairing_ref,request}=command.submission.body;
+   return readAutomationCommandResource(pairing_ref.id,structuredClone(request));
+  }),readArmSourceTransports(basis.snapshot.sources)]);
+  return writer(()=>{
+   const proof=access(),receipt=prior(proof);
+   if(receipt)return receipt;
+   need(same(proof,initial.proof)&&same(capture(proof),basis),'run_recovery_preview_changed');
+   const connections=basis.snapshot.sources.map(({source})=>transports.get(source.baseline_ref.apply_id).observation);
+   function check(){
+    const now=authority.runApprovalTimeInTransaction();
+    need(same(now.domain,sample.domain)&&now.tick>=sample.tick&&now.tick<sample.validBeforeTick&&
+     now.tick<now.validBeforeTick&&now.tick<sample.tick+preflightWindowNs,'run_recovery_protection_expired');
+    need(same(access(),proof),'run_authorization_changed');
+    publication.assertOriginalInTransaction();
+    // 新代际只能证明已完成执行可供审阅，不恢复来源年龄、运行或派发资格。
+    for(const [index,{source,transport}] of basis.snapshot.sources.entries()){
+     const current=connections[index];
+     need((basis.start.service_boot_id===bootId&&same(current,transport))||
+      settlementReconnectMatches(db,source.baseline_ref,basis.start.service_boot_id,bootId,transport,current),
+      'run_recovery_preview_changed');
+    }
+    for(const evidence of transports.values())evidence.assertCurrentInTransaction();
+    return now;
+   }
+   const now=check(),{run,source,recovery,steps,start,start_ref,execution_ref}=basis;
+   const resources=basis.commands.map((command,index)=>recoveryCommandResource(command,observed[index]));
+   need(resources.every(step=>step.state==='released'),'run_recovery_ineligible');
+   const target=targetState(publication.publication,run.business_state,source.selected_branch);
+   need(target===source.target_state_id&&same(publication.publication.result.artifact_ref,run.artifact_ref),'execution_commit_state');
+   const business_state_after=target===null?null:{state_id:target,revision:nextExecutionRevision(run.business_state.revision)};
+   const view={run_id,execution_id,run_revision:run.revision,start_ref,business_state_before:run.business_state,business_state_after,steps,resources};
+   const review_digest=digest({view,current_sources:basis.currentSources,connections,service_boot_id:bootId,actor:proof.actor,authorization_digest:proof.authorization_digest,
+    context_id,credential:proof.authentication_evidence.credential,recent_authentication:proof.authentication_evidence.recent_authentication,slot:basis.slot,pairs:basis.pairs,run});
+   if(!confirmation)return {...view,review_digest};
+   need(confirmation.review_digest===review_digest,'run_recovery_preview_changed');
+   authority.assertRunCapacityInTransaction(proof);
+   const budget=arm.forRun(proposalRun(run_id)).operation.budget.required;
+   recoveryCommits.write({format:'leafseamer.recovery-execution-commit/1',execution_ref,operation_ref:recovery.operation_ref,start_ref,
+    source_execution_ref:recovery.operation.source_execution_ref,run_id,artifact_ref:run.artifact_ref,arm_generation:run.arm_generation,
+    approval_ref:start.approval_ref,slot_revision:start.slot_revision,run_revision_before:run.revision,run_revision_after:nextExecutionRevision(run.revision),
+    business_state_before:run.business_state,business_state_after,source_digest:digest(basis.snapshot.sources),
+    receive_cursor:run.last_receive_cursor,ingest_revision:run.ingest_revision,steps,
+    clock:{tick_ns:String(now.tick),upper_ns:String(now.upper),lower_ns:String(now.lower),runtime_domain_ref:now.domain,
+     acquisition_ref:now.acquisition_ref,valid_before_tick_ns:String(now.validBeforeTick)},
+    settlement:{service_boot_id:bootId,authorization:proof,resources,connections,review_digest,request_key:requestKey(proof)}},
+   bytes=>recoveryDispatch.reserve(execution_id,budget,bytes,1));
+   check();
+   return settlementReceipt(recoveryCommits.read(execution_id));
+  });
+ }
  async function dispatchRecovery(id,startEvidence,settlementEvidence){
   const initial=writer(()=>{
    const value=readRecoveryDispatch(id);
@@ -2397,6 +2533,7 @@ export function automationRunStore({db,service,bootId,isOpen,authority,publicati
    return writer(()=>{visibleRecovery(authentication,runId);return recoveryPreparations.binding(reservedRecovery(runId,operationId));});
   }}),
   ...(recoveryPreparations?.start&&{startRecoveryExecution}),
+  ...(Number(service.schema_revision)>=59&&{reviewedSettlement,lookupSettlement}),
   ...(recoveries&&{resumeRun,confirmReviewedRecovery,getRecoveryOperation(authentication,runId,operationId){
    checked('LifecycleId',runId);checked('LifecycleId',operationId);
    return writer(()=>{

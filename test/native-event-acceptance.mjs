@@ -38,7 +38,7 @@ async function inspectStep(origin,ca,bearer,request,status='200'){
   return local;
  }
 }
-async function verifyRecovery({seamer,controller,frames,origin,ca,bearer,refresh,armed,executionId,original,terminal,approval,proposalRequest,controllerBinding,executeNew=false,reviewInBrowser}){
+async function verifyRecovery({seamer,controller,frames,origin,ca,bearer,refresh,armed,executionId,original,terminal,approval,proposalRequest,controllerBinding,executeNew=false,reviewInBrowser,authenticateReviewer,connectSource}){
  function send(operation,input){
   const body=Buffer.from(canonical({operation,request:input}));
   return requestHttps(origin,ca,{target:'/auth/local-run-approvals/v1',method:'POST',body,
@@ -122,18 +122,42 @@ async function verifyRecovery({seamer,controller,frames,origin,ca,bearer,refresh
  if(executeNew)assert.ok(grantRef);
  assert.deepEqual(started.start.steps.map(step=>[step.decision,step.grant_ref]),[[stepDecision,grantRef]]);
  if(executeNew)assert.equal(await controller('openRecoveryTarget'),true);
- let result;
- try{
-  if(executeNew)await awaitResult('Controller 未报告恢复动作结果',()=>frames.find(frame=>
+ if(executeNew){
+  const target=await awaitResult('Controller 未报告恢复动作结果',()=>frames.find(frame=>
    frame.event==='automation-target-settled'||frame.event==='automation-target-failed'),Boolean);
-  result=await awaitResult('Seamer 未完成恢复结算',()=>request('get-recovery-operation',choose),value=>value.completion);
+  assert.equal(target.event,'automation-target-settled',JSON.stringify(target));
+  // 派发与释放已完成，接下来的只读核验使用重新认证的身份。
+  async function renewReader(){
+   const fresh=await authenticateReviewer();
+   assert.equal(fresh.principal_id,reserved.operation.initiator.principal_id);
+   bearer=['authorization','Bearer '+fresh.token];
+  }
+  await renewReader();
  }
- catch(error){
-  if(!executeNew)throw error;
+ let releasedResult=false;
+ let result=await awaitResult('Seamer 未完成恢复结算',async()=>{
+  if(executeNew){
+   const view=await readExecution(new_execution_id);
+   assert.equal(view.completion,null,'recovery completion requires reviewed settlement');
+   if(!releasedResult&&view.protection==='recovery_start_window_closed'){
+    assert.equal(view.dispatch.steps[0].submission.terminal,null);
+    assert.equal(await controller('releaseRecoveryResult'),true);
+    releasedResult=true;
+   }
+   if(view.protection==='recovery_start_window_closed'&&view.reconciliation_required)
+    return {needsSettlement:true};
+   return {protection:view.protection,reason_code:view.reconciliation_required?'reconciliation_required':
+    view.dispatch.steps[0].submission?.terminal?.state.outcome??view.dispatch.steps[0].submission?.state??null};
+  }
+  return request('get-recovery-operation',choose);
+ },value=>value?.completion||value?.needsSettlement);
+ if(result.needsSettlement){
+  const fresh=await authenticateReviewer();
+  assert.equal(fresh.principal_id,reserved.operation.initiator.principal_id);
+  bearer=['authorization','Bearer '+fresh.token];
   const view=await readExecution(new_execution_id);
   const terminal=view.dispatch.steps[0].submission?.terminal;
-  let evidence=null;
-  if(terminal?.state.outcome==='succeeded'&&terminal.state.effect_status==='verified'){
+  if(view.protection==='recovery_start_window_closed'&&terminal?.state.outcome==='succeeded'&&terminal.state.effect_status==='verified'){
    const preflight=await request('preflight-recovery',{run_id,execution_id:new_execution_id});
    assert.deepEqual(preflight.execution_ref,view.dispatch.execution_ref);
    assert.deepEqual(preflight.steps[0].terminal.state_ref,terminal.state_ref);
@@ -153,12 +177,29 @@ async function verifyRecovery({seamer,controller,frames,origin,ca,bearer,refresh
    assert.equal(effect.write_sequence,'1');
    assert.equal(effect.value,12);
    assert.equal(frames.filter(frame=>frame.event==='automation-target-accepted').length,1);
-   evidence={resource:'released',write_sequence:effect.write_sequence,replay:'original_start',restart:'terminal_restored'};
-  }
-  const stages=frames.filter(frame=>frame.event==='automation-target-stage'||frame.event==='automation-target-stage-failed'||frame.event==='automation-target-failed')
-   .map(({event,stage,code,cause,close_reason,disposition})=>({event,stage,code,cause,close_reason,disposition}));
-  throw new Error(JSON.stringify({protection:view.protection,evidence,stages,steps:view.dispatch.steps.map(({submission})=>({
-   state:submission?.state??null,terminal:submission?.terminal?.state??null}))}),{cause:error});
+   // 订阅管理与结算分别登录，避免把管理范围加到审阅令牌。
+   const manager=await controller('authenticateSubscriptionManager',controllerBinding);
+   const {view:resumed}=await connectSource(['authorization','Bearer '+manager.token]);
+   const [prior]=preview.snapshot.sources;
+   assert.deepEqual(resumed.snapshot_ref,prior.source.baseline_ref.snapshot_ref);
+   assert.ok(BigInt(resumed.binding.connection_generation)>BigInt(prior.transport.connection_generation));
+   assert.ok(BigInt(resumed.ack_cursor)>BigInt(prior.transport.ack_cursor));
+   let receipt;
+   if(reviewInBrowser)receipt=await reviewInBrowser({run_id,execution_id:new_execution_id,settlement:true});
+   else{
+    const {context_id,idempotency_key}=await context('create-settlement-context');
+    const input={run_id,execution_id:new_execution_id,expected_revision:paused.revision,context_id};
+    const review=await request('review-settlement',input);
+    assert.equal(review.resources.length,1);
+    assert.deepEqual(review.resources[0].resource,preflight.current_resources.steps[0].resource);
+    receipt=await request('confirm-settlement',{...input,review_digest:review.review_digest,idempotency_key});
+    assert.deepEqual((await request('lookup-settlement',{run_id,context_id,idempotency_key})).result,receipt);
+   }
+   result=await request('get-recovery-operation',choose);
+   assert.equal(result.completion.digest,receipt.commit_digest);
+   assert.deepEqual(result.completion.body.settlement.connections,[{state:'ready',connection_generation:resumed.binding.connection_generation,
+    ack_cursor:resumed.ack_cursor,ack_payload_digest:resumed.ack_payload_digest}]);
+  }else assert.fail('原恢复执行缺少成功终态');
  }
  const {completion}=result,view=await readExecution(new_execution_id),previous=await readExecution(executionId);
  assert.equal(completion.notification.event_id,new_execution_id+'.completed');
@@ -360,7 +401,7 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
   const browser=config.publication_gui,gui=browser?await wait(()=>frames.find(f=>f.event==='gui-endpoint')):null;
   let executionSource=null,referenceTimeline=null;
   const armedDispatch=config.verify_armed_target_dispatch===true;
-  const managedSubscriptions=config.first_enrollment&&config.incremental_source_event&&process.env.LEAFSEAMER_MANAGED_SOURCE_SUBSCRIPTION_TEST==='1';
+  const managedSubscriptions=config.first_enrollment&&config.incremental_source_event&&(recoveryExecute||process.env.LEAFSEAMER_MANAGED_SOURCE_SUBSCRIPTION_TEST==='1');
   const focused=config.focused_dispatch===true;
   if(focused)assert.ok(armedDispatch&&nativeReceiver&&(!browser||config.drop_submission_reply||config.recovery_reconciliation));
   if(armedDispatch){
@@ -386,7 +427,7 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
    assert.equal(built.status,0,[built.stderr,built.stdout,built.error?.code].join('\n'));
    await controller('configurePublicationGui',assets);
   }
-  if(browser&&!focused)await configureGui();
+  if(browser&&(!focused||recoveryReconciliation))await configureGui();
   await controller('bind',[{identity:second.identity,cert:materials.leaves[1].cert,origin:second.origin,server_name:'127.0.0.1',trust_bundle_digest:second.configuration.trust_bundle_digest}]);
   await seamer('bind',[{identity:first.identity,cert:materials.leaves[0].cert,origin:first.origin,server_name:'127.0.0.1',trust_bundle_digest:first.configuration.trust_bundle_digest}]);
   const armTarget=config.arm_target,actionDevice=armTarget??first.device_id;
@@ -442,7 +483,7 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
   }
   await seamer('releaseEvents',page.handle_id);
   if(!focused)await assert.rejects(seamer('currentEvents',page.handle_id),{code:'peer_event_handle'});
-  let stopScope=null,eventApproval=null,approvalProtection=null,closeSubscription=null,finishConsumer=null,grantRef=null,priorMatchSet=null;
+  let stopScope=null,eventApproval=null,approvalProtection=null,closeSubscription=null,finishConsumer=null,grantRef=null,priorMatchSet=null,connectSource;
   if(config.verifyEventScopes!==false){
   const leftId=active.transcript.parties.find(p=>p.service_id===first.identity.service_id).binding_id,left=await controller('get',leftId);
   const scopeRequest={request_id:id(),device_ids:[first.device_id]},registered=await controller('registerEventScope',scopeRequest);
@@ -521,15 +562,14 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
    const confirmedGeneration=replacement.attached.binding.connection_generation;
    const confirmed=armedDispatch?adopted:await seamer('adoptSnapshot',{...adoption,connection_attempt_id:replacement.connection_attempt_id,confirm:true,transportReady:true});assert.deepEqual(confirmed.receipt,adopted.receipt);assert.equal(confirmed.confirmation.state,'confirmed');assert.equal(confirmed.confirmation.transport_ready,true);assert.equal(confirmed.confirmation.view.ack_cursor,'1');assert.equal(confirmed.confirmation.view.state,'live');assert.equal(confirmed.confirmation.view.binding.connection_generation,confirmedGeneration);assert.equal(confirmed.sources[0].reject_floor,baselineSequence);assert.equal(confirmed.sources[0].state,'baseline_required');assert.notEqual(confirmed.confirmation.view.ack_payload_digest,manifest.manifest_digest);frames.push({event:'native-service-snapshot-confirmed',...confirmed});
    let checkpoint=confirmed.confirmation.view;
-   if(managedSubscriptions&&!armedDispatch){
-    await seamer('detachSubscription',replacement.connection_attempt_id);
+   connectSource=async bearer=>{
     const target='/auth/local-source-subscriptions/v1',{purpose:_,...request}=subscriptionRequest,body=Buffer.from(canonical({operation:'connect',request}));
     const post=headers=>requestHttps(second.apiOrigin,materials.ca,{method:'POST',target,body,
      headers:[['Content-Type','application/json'],['Content-Length',String(body.length)],...headers]});
     assert.equal((await post([])).status,'401');
-    const auth=[['Authorization','Bearer '+issued.token]];
+    const auth=[bearer];
     assert.equal((await post([...auth,['X-Forwarded-For','127.0.0.1']])).status,'403');
-    let joined,confirmation;
+    let joined;
     const deadline=performance.now()+5000;
     do{
      const response=await post(auth);
@@ -543,9 +583,14 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
     }while(true);
     const {view}=await seamer('getSubscription',subQuery);
     assert.equal(joined.state,'confirmed');
+    return {view,joined};
+   };
+   if(managedSubscriptions&&!armedDispatch){
+    await seamer('detachSubscription',replacement.connection_attempt_id);
+    const {view,joined}=await connectSource(['Authorization','Bearer '+issued.token]);
     assert.equal(view.binding.connection_generation,String(BigInt(confirmedGeneration)+1n));
     assert.equal(view.ack_cursor,'2');assert.equal(view.state,'live');
-    confirmation={state:joined.state,apply_id:joined.apply_id,transport_ready:joined.transport_ready,view};
+    const confirmation={state:joined.state,apply_id:joined.apply_id,transport_ready:joined.transport_ready,view};
     frames.push({event:'native-service-snapshot-resumed',confirmation,receipt:adopted.receipt});
     frames.push({event:'native-managed-source-subscription',result:joined});checkpoint=view;
    }else if(!focused){
@@ -809,10 +854,8 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
     const [code]=await once(driver,'close');assert.equal(code,0,stderr+'\n'+stdout);
     return JSON.parse(stdout);
    }
-   const reviewInBrowser=browser&&recoveryReconciliation?async query=>{
-    await configureGui();
-    return runGuiCheck('seamer-recovery-reservation-browser.mjs',{query});
-   }:undefined;
+   const reviewInBrowser=browser&&recoveryReconciliation?
+    query=>runGuiCheck('seamer-recovery-reservation-browser.mjs',{query}):undefined;
    if(browser&&!focused){
     const outcome=await runGuiCheck('seamer-first-pairing-publication-browser.mjs',{published,program});
     assert.equal(outcome.bindings_digest,published.bindings_digest);assert.ok(BigInt(outcome.version)>BigInt(published.definition_version));
@@ -960,7 +1003,8 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
       issued=await controller('renewRecoveryIdentity',left.binding_id);
       assert.equal(issued.principal_id,first.principal_id);
       const recovery=await verifyRecovery({seamer,controller,frames,origin:second.apiOrigin,ca:materials.ca,bearer:['authorization','Bearer '+issued.token],refresh,armed,
-       executionId,original,approval:orgApproval.approval_ref,proposalRequest,controllerBinding:left.binding_id,reviewInBrowser,executeNew:true});
+       executionId,original,approval:orgApproval.approval_ref,proposalRequest,controllerBinding:left.binding_id,reviewInBrowser,executeNew:true,connectSource,
+       authenticateReviewer:async()=>{issued=await controller('authenticateSettlementReviewer',left.binding_id);return issued;}});
       frames.push({event:'native-recovery-reconciliation',...recovery});
       await controller('finish');return;
      }

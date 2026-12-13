@@ -23,7 +23,7 @@ export function snapshotIngestStore({db,service,bootId,isOpen,receiver}){
  const writer=work=>{live();need(!db.inTransaction,'outer_transaction');return db.transaction(work).immediate();};
  function original(owner,subscription,snapshot){const row=db.prepare('SELECT body_jcs,body_digest,receipt_jcs,receipt_digest FROM snapshot_ingest_apply WHERE owner_key=? AND subscription_id=? AND snapshot_id=?').raw().get(owner,subscription,snapshot);return row?{body:unpack(row[0],row[1]),receipt:unpack(row[2],row[3])}:null;}
  function currentSource(key){const row=db.prepare('SELECT r.body_jcs,r.body_digest FROM ingest_source_revision r JOIN ingest_source_head h USING(source_key_digest,revision) WHERE source_key_digest=?').raw().get(digest(key));return row?unpack(...row):null;}
- function effectiveSource(value){
+ function effectiveSource(value,continuityBoot=bootId){
   if(!value||!withReconciliation||value.state==='closed')return value;
   const latest=latestReconcileProjection(db,value.baseline_ref.apply_id,value.source_key);
   let current=value;
@@ -31,7 +31,7 @@ export function snapshotIngestStore({db,service,bootId,isOpen,receiver}){
    const view=latest.view;
    let state=view.state==='closed'?'closed':value.state==='quarantined'?'quarantined':
     view.state==='synchronized'?value.state:view.state;
-   const continuity=state==='baseline_required'?readReconcileContinuity(db,value,latest,bootId):null;
+   const continuity=state==='baseline_required'?readReconcileContinuity(db,value,latest,continuityBoot):null;
    if(continuity)state='synchronized';
    current={...value,state,contiguous_sequence:view.contiguous_sequence,highest_seen_sequence:max(value.highest_seen_sequence,view.highest_seen_sequence),
     publisher_projection_revision:latest.entity_revision,publisher_projection_digest:digest(latest),...mergeGaps(value,view.gaps),
@@ -44,7 +44,7 @@ export function snapshotIngestStore({db,service,bootId,isOpen,receiver}){
   const highest=faults.reduce((sequence,fault)=>max(sequence,fault.identity.source_sequence),current.highest_seen_sequence);
   return {...current,state,highest_seen_sequence:highest,...mergeGaps(current,faults.flatMap(fault=>fault.gap?[fault.gap]:[]))};
  }
- function resolveAutomationSourcesInTransaction(inputs){
+ function resolveInputs(inputs,continuityBoot){
   live();need(withReconciliation&&db.inTransaction,'source_transaction');
   const slots=inputs.filter(input=>input.source==='event'||input.source==='observation'),byRegistration=new Map();
   if(slots.length===0)return [];
@@ -75,7 +75,7 @@ export function snapshotIngestStore({db,service,bootId,isOpen,receiver}){
    const {value}=current[0];
    let resolved=evaluated.get(lookup);
    if(!resolved){
-    const effective=effectiveSource(value),frontier=latestEvent.get(value.baseline_ref.apply_id,digest(value.source_key))??null;
+    const effective=effectiveSource(value,continuityBoot),frontier=latestEvent.get(value.baseline_ref.apply_id,digest(value.source_key))??null;
     resolved={state:effective.state,source:{source_key:value.source_key,binding_ref:value.binding_ref,
      baseline_ref:value.baseline_ref,source_revision:value.revision,state_digest:digest({effective,frontier}),
      ...(effective.state==='synchronized'&&effective.continuity&&{continuity:effective.continuity})}};
@@ -91,7 +91,11 @@ export function snapshotIngestStore({db,service,bootId,isOpen,receiver}){
  function bound(value){const {subscription:s}=value;need(s.owner.kind==='service'&&s.owner.consumer_service_id===service.service_id&&s.owner.consumer_database_instance_id===service.database_instance_id&&s.purpose==='canonical_trigger','owner');return value;}
  function sourceStateInTransaction(key){live();need(db.inTransaction,'source_transaction');return effectiveSource(currentSource(key));}
  return Object.freeze({
-  resolveAutomationSourcesInTransaction,
+  resolveAutomationSourcesInTransaction(inputs){return resolveInputs(inputs,bootId);},
+  // 只比较原执行的连续性凭据。仍从当前投影、来源头、故障与最新事件重建，不能用旧启动域授予新动作资格。
+  matchesSettlementSourcesInTransaction(inputs,originalBoot,expected){
+   return same(resolveInputs(inputs,originalBoot),expected);
+  },
   sourceStateInTransaction,
   apply(handle){return writer(()=>{
    const value=bound(receiver.currentInTransaction(handle)),{subscription,context,projection}=value,owner=digest(subscription.owner),snapshot=subscription.snapshot_ref;

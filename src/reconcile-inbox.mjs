@@ -195,6 +195,24 @@ export function readReconcileContinuity(db,baseline,projection,bootId){
   origin_digest:event.payload.origin_digest,projection_digest:projectionDigest,checkpoint_digest:hash};
 }
 
+// 仅结算使用。旧 ACK 必须是当前不可变收件箱的前缀，新 ACK 必须覆盖本次启动的新连接检查点和全部已接收帧。
+export function settlementReconnectMatches(db,baseline,originalBoot,bootId,prior,current){
+ if(!db.inTransaction||prior?.state!=='ready'||current?.state!=='ready'||
+  BigInt(current.connection_generation)<=BigInt(prior.connection_generation)||BigInt(current.ack_cursor)<=BigInt(prior.ack_cursor))return false;
+ const {apply_id,snapshot_ref}=baseline;
+ const marker={entry_kind:'sync.ready',payload:{baseline_snapshot_id:snapshot_ref.snapshot_id}};
+ const [count,first,last,ready]=db.prepare(`SELECT count(*),
+  count(*) FILTER(WHERE cursor=? AND receiver_boot_id=? AND connection_generation=? AND body_digest=?),
+  count(*) FILTER(WHERE cursor=? AND receiver_boot_id=? AND connection_generation=? AND body_digest=?),
+  count(*) FILTER(WHERE cursor>? AND receiver_boot_id=? AND connection_generation=? AND body_jcs=? AND body_digest=?)
+  FROM subscription_reconcile_inbox WHERE apply_id=? AND cursor>=?`).raw().get(
+   prior.ack_cursor,originalBoot,prior.connection_generation,'sha256:'+prior.ack_payload_digest,
+   current.ack_cursor,bootId,current.connection_generation,'sha256:'+current.ack_payload_digest,
+   prior.ack_cursor,bootId,current.connection_generation,canonical(marker),digest(marker),apply_id,prior.ack_cursor);
+ const head=db.prepare('SELECT max(cursor) FROM subscription_reconcile_inbox WHERE apply_id=?').pluck().get(apply_id);
+ return first===1&&last===1&&ready===1&&String(head)===current.ack_cursor&&count===head-Number(prior.ack_cursor)+1;
+}
+
 export function reconcileSourceFaults(db,key){
  const rows=db.prepare(`SELECT fault_key,body_jcs,body_digest,apply_id,receiver_boot_id,receiver_clock_domain_id,acquisition_id FROM ingest_source_fault
   WHERE source_key_digest=? ORDER BY fault_key`).raw().all(digest(key));

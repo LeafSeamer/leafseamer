@@ -18,7 +18,7 @@ export async function startNativeReferenceEventPeer({packageRoot,assets,scope,re
  assert.equal(process.platform,'win32');assert.ok(path.isAbsolute(assets));
  const logs=fileURLToPath(new URL('../../logs/',import.meta.url));fs.mkdirSync(logs,{recursive:true});
  const root=fs.mkdtempSync(path.join(logs,'seamer-event-reference-'));
- const udp=dgram.createSocket('udp4');let child,exited,closing,packets=0,stderr='';
+ const udp=dgram.createSocket('udp4');let child,exited,closing,packets=0,diagnostics='';
  function close(){return closing??=(async()=>{
   if(child&&child.exitCode===null&&child.signalCode===null)child.stdin.end('stop\n');
   const result=await exited?.catch(()=>{});
@@ -75,18 +75,19 @@ await serveSupervisedPairing(JSON.parse(fs.readFileSync(${JSON.stringify(resumeF
   }
   const policy={format:'leafseamer-core-bootstrap-policy/1',...scope,artifact_manifest_ref:{manifest_id:'seamer.event.fixture',revision:'1',
    digest:digest({controller_build_sha256:sha(manifest),node_sha256:artifacts['runtime/node.exe']})},platform_profile_ref:{profile_id:'fixture.windows',revision:'1'},
-   policy_revision:'1',bootstrap_timeout_ms:8000,clock_backend_revision:'interrupt.unbiased.1'};
+   policy_revision:'1',bootstrap_timeout_ms:resume.input.recoveryExecute?20000:8000,clock_backend_revision:'interrupt.unbiased.1'};
   const timePolicy={...policy,format:'leafseamer-time-provider-bootstrap-policy/1',artifact_manifest_ref:{manifest_id:'time.event.fixture',revision:'1',
    digest:'sha256:'+artifacts['runtime/reference-time-provider.exe']}};
   child=spawn(executable,[resume.directory,node,path.join(runtime,'fixture-pairing-core.mjs'),'contained-core-auth',
    '--bootstrap-policy',canonical(policy),'--time-provider-policy',canonical(timePolicy)],{stdio:['pipe','pipe','pipe'],windowsHide:true});
-  exited=once(child,'close');exited.catch(()=>{});child.stdin.on('error',()=>{});child.stdout.resume();
-  child.stderr.on('data',part=>{stderr=(stderr+part).slice(-4096);});
+  exited=once(child,'close');exited.catch(()=>{});child.stdin.on('error',()=>{});
+  const capture=part=>{diagnostics=(diagnostics+part).slice(-4096);};
+  child.stdout.on('data',capture);child.stderr.on('data',capture);
   async function read(id){
-   const until=performance.now()+18000;
+   const until=performance.now()+(id==='initial'?policy.bootstrap_timeout_ms+10000:18000);
    while(!fs.existsSync(response)){
-    assert.equal(child.exitCode,null,'native_reference_peer_exit:'+stderr);assert.equal(child.signalCode,null,'native_reference_peer_signal:'+stderr);
-    assert.ok(performance.now()<until,'native_reference_peer_timeout:'+stderr);await delay(10);
+    assert.equal(child.exitCode,null,'native_reference_peer_exit:'+diagnostics);assert.equal(child.signalCode,null,'native_reference_peer_signal:'+diagnostics);
+    assert.ok(performance.now()<until,'native_reference_peer_timeout:'+diagnostics);await delay(10);
    }
    const result=JSON.parse(fs.readFileSync(response));fs.unlinkSync(response);assert.equal(result.id,id);
    if(!result.ok)throw Object.assign(new Error(result.error.message),{code:result.error.code,remoteStack:result.error.stack});
