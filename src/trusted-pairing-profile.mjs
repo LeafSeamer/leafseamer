@@ -92,6 +92,52 @@ export function readTrustedPairingProfile(file,{linux=false}={}){
  }catch{throw Object.assign(new Error('pairing_profile_invalid'),{code:'pairing_profile_invalid'});}
 }
 
+// 每个 Compose 运行代使用独立的空目录。管理员原子发布后，只允许采用一个 /2 原件。
+export function openPendingPublicationPolicy(directory,controllerId,input){
+ const code='publication_policy_inbox';
+ const installed=path.join(directory,'installed'),file=path.join(installed,'approval.json');
+ function inspect(name,isDirectory){
+  const stat=fs.lstatSync(name,{bigint:true});
+  need(stat.uid===0n&&(stat.mode&0o022n)===0n&&
+   (isDirectory?stat.isDirectory():stat.isFile()&&stat.nlink===1n),code);
+  return [stat.dev,stat.ino,stat.ctimeNs].join(':');
+ }
+ need(process.platform==='linux'&&path.isAbsolute(directory)&&fs.realpathSync(directory)===directory&&
+  fs.readdirSync(directory).length===0,code);
+ const initial=inspect(directory,true).split(':',2).join(':');
+ function witness(){
+  const root=inspect(directory,true);
+  need(root.startsWith(initial+':')&&fs.readdirSync(directory).length===1&&fs.readdirSync(installed).length===1,code);
+  return [root,inspect(installed,true),inspect(file,false)].join('/');
+ }
+ let policy=null,pinned=null,withdrawn=false;
+ function current(){
+  if(withdrawn)return null;
+  try{
+   if(policy){
+    need(witness()===pinned,code);
+    return policy;
+   }
+   if(fs.readdirSync(directory).length===0)return null;
+   pinned=witness();
+   const bytes=readLinuxProtectedFile(file,16384),body=json(bytes);
+   need(body.format===eventPublicationFormat&&body.event_age_limits.every(limit=>limit.authority_id===controllerId),code);
+   policy=openInstalledPublicationPolicy({approval_file:file,approval_sha256:'sha256:'+crypto.createHash('sha256').update(bytes).digest('hex')},
+    input,{linux:true});
+   need(witness()===pinned,code);
+   return policy;
+  }catch{withdrawn=true;return null;}
+ }
+ return Object.freeze({
+  assertCurrentInTransaction:reference=>current()?.assertCurrentInTransaction(reference)??false,
+  eventAgePolicy(){
+   const limits=current()?.eventAgePolicy();
+   return limits?Object.freeze({max_condition_nodes:limits.max_condition_nodes,
+    limitInTransaction:(...args)=>current()?.eventAgePolicy().limitInTransaction(...args)??null}):null;
+  }
+ });
+}
+
 export function openInstalledPublicationPolicy(settings,{identity,clock},{linux=false}={}){
  const {approval_file,approval_sha256}=settings;
  const readFile=linux?readLinuxProtectedFile:readLocalFile;

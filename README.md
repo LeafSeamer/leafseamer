@@ -183,6 +183,8 @@ Suite 的 Compose 计划可使用 `contained-compose-linux --data-dir <绝对数
 
 已配对的 Compose Seamer 可从 `publication_policy` 采用安装批准。该批准由 Suite 固定摘要并只读挂载。Seamer 按 Linux 受保护文件规则读取，核对原件、服务库、策略和有效期，再由现有发布事务检查人员授权与当前绑定批准。[Suite 部署说明](https://github.com/LeafSeamer/leafseamer-suite)
 
+来源登记在启动后生成时，可在 Suite 计划中显式启用 `pairing.seamer.await_publication_policy`，同时启用 Seamer 的 `public_api.local_event_bindings` 并省略静态 `publication_policy`。Suite 为当前运行代创建空目录，管理员审阅并通过 `install-publication-policy` 投递本库的 `/2` 原件。Seamer 仅从指定只读挂载采用当前配对 Controller 的来源，锁定文件身份与字节摘要。未投递期间不能据此发布或派发。撤下或替换原件、认证时钟失效或批准到期后，当前运行代保持保护。重新审核需使用新运行代，原发布和运行授权不会自动更新。
+
 可用 `--clock-evidence-profile <绝对路径>` 检查本次 Seamer 启动的签名授时证据。配置 `format` 为 `leafseamer.seamer-linux-clock-evidence-profile/1`，其余字段为 `service_id`、`database_instance_id`、`policy_digest`、`public_key_file` 和 `exchange_directory`。服务与库标识须匹配本次引导策略。公钥和交换目录使用绝对路径，由 root 或服务账户持有并防止其他账户写入。Seamer 使用自己的交换目录、策略和数据库身份。
 
 保存闭锁回执后，Seamer 发布 `challenge-<service_boot_id>.json`。签发方在同一原生时钟域用该挑战签发 `evidence-<service_boot_id>.json`，并让服务账户能够读取证据。回环 `GET /health/ready` 的 `authentication_clock_evidence` 报告 `missing`、`verified`、`expired` 或 `rejected`。`verified` 表示本次签名、作用范围和原期限通过核验，服务仍处于 503 保护态。

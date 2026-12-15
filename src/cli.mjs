@@ -7,7 +7,7 @@ import {importFirstPairingAuthorization,initializeStorage,inspectStorage,migrate
 import {capturePostgresSchedule,ScheduleCaptureError} from './postgres-schedule-capture.mjs';
 import {scheduleImport} from './postgres-schedule-import.mjs';
 import {startSeamer} from './server.mjs';
-import {completeLocalFirstPairing,openInstalledPublicationPolicy,openPairingClock,readLocalFile,readTrustedPairingProfile} from './trusted-pairing-profile.mjs';
+import {completeLocalFirstPairing,openInstalledPublicationPolicy,openPendingPublicationPolicy,openPairingClock,readLocalFile,readTrustedPairingProfile} from './trusted-pairing-profile.mjs';
 import {readProtectedIngressProfile} from './protected-ingress-profile.mjs';
 import {readLinuxClockEvidenceProfile,readLinuxProtectedFile} from './runtime/linux-clock-evidence.mjs';
 const emit=value=>process.stdout.write(JSON.stringify(value)+'\n');
@@ -33,6 +33,9 @@ async function serve(options,contained,referenceSamplingAuthority,onStartupFailu
  if(!/^(0|[1-9][0-9]{0,4})$/.test(port)||file!==undefined&&!path.isAbsolute(file))throw new Error('arguments');
  const profile=file===undefined?null:readTrustedPairingProfile(file,{linux:containedLinux}),stopRequest=new AbortController(),{signal}=stopRequest;
  const inbox=options['--first-pairing-inbox'];
+ const policyInbox=options['--publication-policy-inbox'];
+ if(policyInbox!==undefined&&(!protectedIngress||!containedLinux||!profile?.publicApi?.localEventBindings||
+  profile.publicationPolicy||policyInbox!=='/run/leafseamer-publication-policy'))throw new StorageError('publication_policy_inbox');
  if(inbox!==undefined){
   const stat=inbox===pairingInbox?fs.lstatSync(inbox,{throwIfNoEntry:false}):null;
   if(!protectedIngress||!containedLinux||!profile?.publicApi||profile.authorizationId!==null||
@@ -110,7 +113,8 @@ async function serve(options,contained,referenceSamplingAuthority,onStartupFailu
    supervisedReference,linuxBootstrap,linuxClockEvidenceProfile,referenceSamplingAuthority,onStartupFailure,protectedIngress,...(profile&&{pairing:profile.pairing,publicApi:profile.publicApi,
     armAdmissionApproval:profile.armAdmissionApproval,
     ...(!containedLinux&&{authenticationProvider:input=>openPairingClock(profile,input,publish,signal)}),
-    publicationPolicyFactory:profile.publicationPolicy?input=>openInstalledPublicationPolicy(profile.publicationPolicy,input,{linux:containedLinux}):null})});
+    publicationPolicyFactory:policyInbox?input=>openPendingPublicationPolicy(policyInbox,profile.peer.identity.service_id,input):
+     profile.publicationPolicy?input=>openInstalledPublicationPolicy(profile.publicationPolicy,input,{linux:containedLinux}):null})});
   linuxBootstrap?.monitor(stop);
   if(signal.aborted){await stop();return;}
   if(profile){
@@ -155,7 +159,7 @@ try{
  const capture=command==='capture-postgres-schedule';
  const importing=['import-postgres-schedule','import-sheets-schedule'].includes(command),readingImport=command==='get-schedule-import';
  if(!importing&&!readingImport&&!['capture-postgres-schedule','init-storage','migrate-storage','identity-status','storage-status','import-first-pairing','start','contained-core-auth','contained-core-linux','contained-compose-linux','start-protected-ingress'].includes(command)||args.length%2)throw new Error('arguments');
- const allowed=capture?['--psql','--service-file','--service']:['--data-dir',...(composeCore?['--bootstrap-policy','--ingress-profile','--clock-evidence-profile','--pairing-profile','--first-pairing-inbox','--reference-provider','--reference-capture']:containedLinux?['--host','--port','--bootstrap-policy','--clock-evidence-profile','--pairing-profile']:command==='start'||contained?['--host','--port','--pairing-profile',...(contained?supervisorOptions:[])]:ingress?['--ingress-profile']:command==='migrate-storage'?['--to-revision']:command==='import-first-pairing'?importOptions:[])];
+ const allowed=capture?['--psql','--service-file','--service']:['--data-dir',...(composeCore?['--bootstrap-policy','--ingress-profile','--clock-evidence-profile','--pairing-profile','--first-pairing-inbox','--publication-policy-inbox','--reference-provider','--reference-capture']:containedLinux?['--host','--port','--bootstrap-policy','--clock-evidence-profile','--pairing-profile']:command==='start'||contained?['--host','--port','--pairing-profile',...(contained?supervisorOptions:[])]:ingress?['--ingress-profile']:command==='migrate-storage'?['--to-revision']:command==='import-first-pairing'?importOptions:[])];
  if(command==='init-storage')allowed.push('--to-revision');
  if(command==='start')allowed.push('--schedule-poll-profile');
  if(importing||readingImport)allowed.push('--import-id');
