@@ -12,8 +12,8 @@ const {initializeStorage,migrateStorage,openStorage}=await load('storage.mjs');
 const {bindingApprovalStore}=await load('binding-approval-store.mjs');
 import {source,digest} from './automation-program-fixture.mjs';
 const id=()=>crypto.randomUUID(),tables=['binding_approval_revision','binding_approval_head','binding_approval_operation','binding_approval_outbox'];
-function fixture(t){
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'leafseamer-binding-approval-'));initializeStorage(dir);const service=migrateStorage(dir,'3'),scope={authority_service_id:service.service_id,database_instance_id:service.database_instance_id};
+function fixture(t,revision='3'){
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'leafseamer-binding-approval-'));initializeStorage(dir);const service=migrateStorage(dir,revision),scope={authority_service_id:service.service_id,database_instance_id:service.database_instance_id};
  const actor={issuer_id:id(),issuer_epoch:id(),principal_id:id(),principal_kind:'human'},authority={authorizeInTransaction({operation_id,definition_id,context_id}){return {scope,actor,context_id,request_epoch:service.request_epoch,operation_id,definition_id,authorization_digest:digest('synthetic-authority')};}};
  const store=openStorage(dir,{draftAuthority:authority});const draft=store.drafts.create(null,{context:{context_id:'context',idempotency_key:'create'},content:{program:source().program,selections:[],policy_ref:{kind:'policy',scope,object_id:'policy',revision:'1',digest:digest({})}},metadata:{name:'绑定批准事务',description:'',layout:{}}});store.close();
  let db,api;const state={onAuthority:null,onSource:null,onPrepare:null,prepared:0,released:0,paired:true,event:null,eventReleased:0},bundle={registration_ref:{id:'synthetic-registration'},bindings:[]},prepared={pairing_ref:{id:id(),revision:'4',digest:digest('pairing')},request:{scope:{synthetic:true}},reply:{bundle},bundle_digest:digest(bundle)};
@@ -28,6 +28,34 @@ function fixture(t){
  const request={request_id:id(),approval_id:id(),definition_id:draft.definition_id,expected_bundle_digest:prepared.bundle_digest};
  return {get db(){return db;},get api(){return api;},reopen(){db.close();open();},state,prepared,actor,request,query:{binding_id:id(),scope:{synthetic:true},device_id:id(),expected_registration_ref:null},counts:()=>tables.map(name=>db.prepare('SELECT count(*) FROM '+name).pluck().get())};
 }
+test('隔离 Cut 发布只接受本次登记中的静态场景引用，覆盖规则及状态机',t=>{
+ const f=fixture(t,'11'),collection=id(),model=source(),action=model.action_bindings[0],bundle=f.prepared.reply.bundle;
+ const scene_refs=['A','B'].map(name=>({collection_ref:collection,collection_generation:'1',catalog_revision:'1',
+  binding_revision:'2',scene_id:'scene_'+digest(name).slice(7)}));
+ Object.assign(action,{capability_id:'obs.program_scene.set',parameter_slots:[]});
+ bundle.registration={registration_id:'source-'+collection,capability_id:action.capability_id,device_id:action.device_id,
+  qualification:{qualification:'fixed_obs_cut_catalog/1'},parameter_scope:'all_allowed_parameters',scene_refs};
+ const selection={binding_id:action.binding_id,kind:'action',content_ref:{id:action.binding_id,revision:'1',digest:digest(action)}};
+ Object.assign(bundle,{bindings:[{...selection,value:action}],schemas:[{binding_id:action.binding_id,schema_ref:action.parameter_schema_ref}],
+  alias_table:{entries:[]}});
+ f.request.expected_bundle_digest=f.prepared.bundle_digest=digest(bundle);
+ f.api.approve(null,null,f.request);
+ const draft={definition_id:f.request.definition_id,selection_digest:digest([selection]),
+  content:{selections:[selection],program:model.program,policy_ref:model.policy_ref}};
+ const prepare=()=>f.api.preparePublication(draft,{assertCurrentInTransaction:()=>true});
+ const steps=model.program.groups[0].steps;
+ steps.forEach((step,i)=>{step.parameters={scene_ref:scene_refs[i]};});
+ assert.equal(prepare().snapshot.bindings.length,1);
+ const denied={code:'binding_approval_publication_scene'};
+ steps[1].parameters.scene_ref={...scene_refs[1],collection_ref:id()};
+ assert.throws(prepare,denied);
+ draft.content.program={kind:'state_machine',transitions:[{exit:[],transition:[],enter:steps}]};
+ assert.throws(prepare,denied);
+ steps[1].parameters.scene_ref=scene_refs[1];
+ assert.equal(prepare().snapshot.bindings.length,1);
+ steps[0].parameter_bindings.push({target_pointer:'/scene_ref/scene_id',value:{kind:'literal',value:scene_refs[1].scene_id}});
+ assert.throws(prepare,denied);
+});
 test('绑定批准、精确重放、撤销和通知持久原子保存，重开库不复活',t=>{
  const f=fixture(t),approved=f.api.approve(null,null,f.request),ref={id:approved.approval_id,revision:'1',digest:digest(approved)};
  assert.deepEqual(f.counts(),[1,1,1,1]);assert.deepEqual(f.api.approve(null,null,f.request),approved);assert.deepEqual(f.api.check(null,ref,f.request.definition_id,null),approved);

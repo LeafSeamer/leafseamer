@@ -12,7 +12,7 @@ export const same=(a,b)=>canonicalize(a)===canonicalize(b);
 export const checked=(name,value)=>{validateAutomationModel(name,value);return freeze(structuredClone(value));};
 const fields=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join(',')===[...keys].sort().join(',');
 const ordered=values=>[...new Set(values)].sort((a,b)=>Buffer.compare(Buffer.from(canonicalize(a)),Buffer.from(canonicalize(b))));
-const allSteps=program=>program.kind==='rule'?program.groups.flatMap(group=>group.steps):program.transitions.flatMap(value=>[...value.exit,...value.transition,...value.enter]);
+export const allSteps=program=>program.kind==='rule'?program.groups.flatMap(group=>group.steps):program.transitions.flatMap(value=>[...value.exit,...value.transition,...value.enter]);
 
 // 只验证可信来源返回的固定原件及其绑定，不把摘要、complete 或审阅文档本身当作来源批准。
 // 调用方仍须在最终写事务内要求该来源复核当前注册、审阅及所有允许参数的作用范围资格。

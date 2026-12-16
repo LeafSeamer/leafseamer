@@ -3,11 +3,23 @@ import {canonical,digest,same} from './runtime/auth-clock-value.mjs';
 import {clockInteger} from './runtime/native-clock.mjs';
 import {deviceBindingsBundle} from './runtime/peer-device-bindings.mjs';
 import {validateAutomationModel} from './sdk/automation-program.mjs';
+import {allSteps} from './automation-publication.mjs';
 const need=(ok,code)=>{if(!ok)throw Object.assign(new Error('binding_approval_'+code),{code:'binding_approval_'+code});};
 const fields=(v,keys)=>need(v&&Object.keys(v).sort().join(',')===keys.split(',').sort().join(','),'request');
 const uuid=v=>need(typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v),'request');
 const hash=v=>need(typeof v==='string'&&/^sha256:[0-9a-f]{64}$/.test(v),'request');
 const put=result=>need(result.changes===1,'storage');
+// 参数 Schema 只说明引用形状。发布时还要核对配对方本次登记的两个确定场景。
+function confirmedCutScenes(registration,action){
+ const refs=registration.scene_refs,collection=registration.registration_id.slice('source-'.length);
+ need(registration.qualification?.qualification==='fixed_obs_cut_catalog/1'&&
+  registration.capability_id===action.capability_id&&registration.registration_id==='source-'+collection&&
+  registration.device_id===action.device_id&&same(action.parameter_slots,[])&&
+  Array.isArray(refs)&&refs.length===2&&refs.every(ref=>ref&&typeof ref.scene_id==='string'&&
+   /^scene_[0-9a-f]{64}$(?![\s\S])/.test(ref.scene_id)&&same(ref,{collection_ref:collection,collection_generation:'1',
+    catalog_revision:'1',binding_revision:'2',scene_id:ref.scene_id}))&&refs[0].scene_id!==refs[1].scene_id,'publication_scene');
+ return refs;
+}
 function eventBindingCandidate(event,device){
  const {registration, fault}=event.reply.bundle,{binding_ref:binding,qualification:qualified,payload_schema_ref:schema,payload_schema:document}=registration;
  const bundle=device.reply.bundle,catalog=bundle.registration,review=qualified.review;
@@ -193,7 +205,7 @@ export function bindingApprovalStore({db,service,isOpen,authority,receiver,event
   inside();const definition=draft.definition_id;
   need(policy.assertCurrentInTransaction(draft.content.policy_ref)===true,'publication_policy');
   const selections=new Map(draft.content.selections.map(item=>[item.kind+':'+item.binding_id,item]));
-  const selected=new Map(),devices=new Map(),events=new Map();
+  const selected=new Map(),devices=new Map(),events=new Map(),cutScenes=new Map();
   function match(binding){
    const key=binding.kind+':'+binding.binding_id,item=selections.get(key);
    if(!item||!same(item.content_ref,binding.content_ref))return null;
@@ -207,8 +219,14 @@ export function bindingApprovalStore({db,service,isOpen,authority,receiver,event
     const key=match(binding);if(!key)continue;
     const schema=binding.kind==='action'?bundle.schemas.find(item=>item.binding_id===binding.binding_id):null;
     need(binding.kind!=='action'||schema&&bundle.registration.parameter_scope==='all_allowed_parameters'&&binding.value.footprint.complete,'publication_footprint');
+    if(binding.kind==='action'&&binding.value.capability_id==='obs.program_scene.set')
+     cutScenes.set(binding.binding_id,confirmedCutScenes(bundle.registration,binding.value));
     selected.set(key,{binding,schema,approval_ref,kind:'device',aliases:bundle.alias_table.entries});devices.set(id,{approval_ref,value});
    }
+  }
+  if(cutScenes.size)for(const step of allSteps(draft.content.program)){
+   if(step.kind!=='action'||!cutScenes.has(step.action_binding_id))continue;
+   need(same(step.parameter_bindings,[])&&cutScenes.get(step.action_binding_id).some(scene_ref=>same(step.parameters,{scene_ref})),'publication_scene');
   }
   const eventRows=db.prepare(eventColumns+` AS a WHERE definition_id=? AND revision=1
    AND NOT EXISTS(SELECT 1 FROM event_binding_approval_revision r WHERE r.approval_id=a.approval_id AND r.revision=2)`).raw().all(definition);
