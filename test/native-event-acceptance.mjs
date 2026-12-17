@@ -406,7 +406,7 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
   const armedDispatch=config.verify_armed_target_dispatch===true;
   const managedSubscriptions=config.first_enrollment&&config.incremental_source_event&&(recoveryExecute||process.env.LEAFSEAMER_MANAGED_SOURCE_SUBSCRIPTION_TEST==='1');
   const focused=config.focused_dispatch===true;
-  if(focused)assert.ok(armedDispatch&&nativeReceiver&&(!browser||config.drop_submission_reply||config.recovery_reconciliation));
+  if(focused)assert.ok(armedDispatch&&nativeReceiver&&(!browser||config.obs_target||config.drop_submission_reply||config.recovery_reconciliation));
   if(armedDispatch){
    assert.ok(config.source_reference_capture);
    const original=await wait(()=>frames.find(f=>f.event==='event-source-published'));
@@ -430,7 +430,7 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
    assert.equal(built.status,0,[built.stderr,built.stdout,built.error?.code].join('\n'));
    await controller('configurePublicationGui',assets);
   }
-  if(browser&&(!focused||recoveryReconciliation))await configureGui();
+  if(browser&&(!focused||recoveryReconciliation||config.obs_target))await configureGui();
   await controller('bind',[{identity:second.identity,cert:materials.leaves[1].cert,origin:second.origin,server_name:'127.0.0.1',trust_bundle_digest:second.configuration.trust_bundle_digest}]);
   await seamer('bind',[{identity:first.identity,cert:materials.leaves[0].cert,origin:first.origin,server_name:'127.0.0.1',trust_bundle_digest:first.configuration.trust_bundle_digest}]);
   const armTarget=config.arm_target,actionDevice=armTarget??first.device_id;
@@ -846,10 +846,18 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
     operations:['updateDraft','publishDefinition'],ttl_ms:30000,max_unique_requests:3}});
    assert.equal(publicationContext.status,'201');
    csrf=new Headers(lastHeaders).get('x-csrf-token');assert.match(csrf,/^[A-Za-z0-9_-]{43}$/);
+   const cut=obs&&browser?{definition_id,approval_id:deviceApproval.approval_id,target:obs.scene_ref,
+    initial:deviceApproval.bundle.registration.scene_refs.find(ref=>ref.scene_id!==obs.scene_ref.scene_id)}:null;
    const publishRequest=await seamer('prepareEventPublication',{identity:await refresh(),definition_id,event:candidate.binding,action,
-    context_id:publicationContext.body.data.context_id,...(obs&&{scene_ref:obs.scene_ref})});
-   const publishedHttp=await client.call('publishDefinition',{path:{definition_id},body:publishRequest});
-   assert.equal(publishedHttp.status,'201',JSON.stringify(publishedHttp.body));const published=publishedHttp.body;
+    context_id:publicationContext.body.data.context_id,...(obs&&{scene_ref:cut?cut.initial:obs.scene_ref})});
+   let published;
+   if(cut){
+    ({published}=await runGuiCheck('seamer-first-pairing-publication-browser.mjs',{cut}));
+    assert.equal(published.definition_id,definition_id);
+   }else{
+    const publishedHttp=await client.call('publishDefinition',{path:{definition_id},body:publishRequest});
+    assert.equal(publishedHttp.status,'201',JSON.stringify(publishedHttp.body));published=publishedHttp.body;
+   }
    const readProgram=identity=>seamer('readPublishedEventProgram',{identity,definition_id,version:published.definition_version});
    const program=await readProgram(await refresh());
    if(obs)assert.deepEqual(program.program.groups[0].steps[0].parameters,{scene_ref:obs.scene_ref});
