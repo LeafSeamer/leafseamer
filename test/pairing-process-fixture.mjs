@@ -319,7 +319,8 @@ async function execute(command,value){
  if(command==='prepareEventPublication'){
   const actor=identityHandles.get(value.identity),draft=app.drafts.get(actor,value.definition_id);
   const material=publicationMaterial(draft.scope),program=material.content.program,step=program.groups[0].steps[0];
-  program.trigger_binding_id=value.event.binding_id;step.action_binding_id=value.action.binding_id;step.parameters={value:12};
+  program.trigger_binding_id=value.event.binding_id;step.action_binding_id=value.action.binding_id;
+  step.parameters=value.action.value.capability_id==='obs.program_scene.set'?{scene_ref:value.scene_ref}:{value:12};
   const {context_id}=value;
   const result=app.drafts.update(actor,value.definition_id,{context:{context_id,idempotency_key:id()},expected_draft_revision:draft.revision,
    content:{...material.content,policy_ref:publication.content.policy_ref,selections:[value.event,value.action].map(({kind,binding_id,content_ref})=>({kind,binding_id,content_ref}))}});

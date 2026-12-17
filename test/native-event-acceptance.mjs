@@ -388,7 +388,7 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
  const scheduledAdmission=config.scheduled_admission===true;
  const recoveryReconciliation=config.recovery_reconciliation===true;
  const recoveryExecute=config.recovery_execute===true;
- const nativeReceiver=config.source_reference_capture&&(config.drop_submission_reply||scheduledAdmission||recoveryReconciliation||process.env.LEAFSEAMER_EVENT_RECEIVER_NATIVE_TEST==='1');
+ const nativeReceiver=config.source_reference_capture&&(config.obs_target||config.drop_submission_reply||scheduledAdmission||recoveryReconciliation||process.env.LEAFSEAMER_EVENT_RECEIVER_NATIVE_TEST==='1');
  const nativeReferenceAssets=nativeReceiver?process.env.LEAFSEAMER_SUPERVISOR_DIST:null;
  if(nativeReceiver)assert.ok(config.first_enrollment&&nativeReferenceAssets&&path.isAbsolute(nativeReferenceAssets));
  let referenceWitness=null;
@@ -828,6 +828,13 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
     request:{request_id:id(),approval_id:id(),definition_id,expected_bundle_digest:deviceCandidate.bundle_digest},
     context:{context_id:deviceContext.context_id,operation_id:'approveDefinitionBindings'}});
    const action=deviceApproval.bundle.bindings.find(binding=>binding.kind==='action');
+   const obs=config.obs_target?frames.find(frame=>frame.event==='automation-obs-bound'):null;
+   if(config.obs_target){
+    assert.equal(obs?.device,actionDevice);
+    assert.equal(action.value.capability_id,'obs.program_scene.set');
+    assert.deepEqual(action.value.parameter_slots,[]);
+    assert.ok(deviceApproval.bundle.registration.scene_refs.some(ref=>canonical(ref)===canonical(obs.scene_ref)));
+   }
    let csrf=null,lastHeaders=[];
    const client=createClient('seamer',contractSelection,async packet=>{
     const response=await requestHttps(second.apiOrigin,materials.ca,{...packet,headers:[...packet.headers,bearer,
@@ -840,11 +847,12 @@ export async function verifyNativeEventRead({frames,core,config,materials}){
    assert.equal(publicationContext.status,'201');
    csrf=new Headers(lastHeaders).get('x-csrf-token');assert.match(csrf,/^[A-Za-z0-9_-]{43}$/);
    const publishRequest=await seamer('prepareEventPublication',{identity:await refresh(),definition_id,event:candidate.binding,action,
-    context_id:publicationContext.body.data.context_id});
+    context_id:publicationContext.body.data.context_id,...(obs&&{scene_ref:obs.scene_ref})});
    const publishedHttp=await client.call('publishDefinition',{path:{definition_id},body:publishRequest});
    assert.equal(publishedHttp.status,'201',JSON.stringify(publishedHttp.body));const published=publishedHttp.body;
    const readProgram=identity=>seamer('readPublishedEventProgram',{identity,definition_id,version:published.definition_version});
    const program=await readProgram(await refresh());
+   if(obs)assert.deepEqual(program.program.groups[0].steps[0].parameters,{scene_ref:obs.scene_ref});
    assert.deepEqual(program.input_bindings,[input]);assert.deepEqual(program.action_bindings,[action.value]);
    assert.equal(program.program.trigger_binding_id,input.binding_id);assert.equal(digest(program),published.program_digest);
    async function runGuiCheck(script,expected){
